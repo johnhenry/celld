@@ -1,5 +1,5 @@
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
-// Modified by John Henry (johnhenry/celld fork): the sockets of loaded Workers cross the loader fetch (denoland/celld#305).
+// Modified by John Henry (johnhenry/celld fork): the sockets of loaded Workers cross the loader fetch (denoland/celld#305); only the request that fetched one binds it.
 
 //! WebSockets inside the isolate: the registry, the ops JS calls, and the
 //! frames waiting to leave.
@@ -413,6 +413,7 @@ pub(super) fn op_ws_upgrade(
                 want_response: true,
                 target: None,
                 facet,
+                loaded: None,
                 reply: tx,
             })
             .is_ok()
@@ -534,6 +535,7 @@ pub(super) fn op_ws_connect(
                 want_response: false,
                 target: None,
                 facet,
+                loaded: None,
                 reply: tx,
             })
             .is_ok()
@@ -586,6 +588,27 @@ pub(super) fn op_ws_bind_target(
         Ok(facet) => facet,
         Err(error) => return loader_throw(scope, &error),
     };
+    // A loaded Worker's socket is claimed here, on the JS thread, where the
+    // request accepting it is known: only the request that made the loader
+    // fetch gets it. A target it cannot claim binds nothing, and the caller's
+    // socket reports an abnormal close.
+    let loaded = match target.loaded.as_deref() {
+        Some(token) => {
+            match crate::ws_registry::take_loaded_websocket(token, &super::loaded_claimant(scope)) {
+                Some(worker) => Some(worker),
+                None => {
+                    let (pull_tx, pull_rx) = ws_pull_channel();
+                    ws_pull_register(id, pull_rx);
+                    if cell.is_empty() {
+                        ws_track_request_socket(id);
+                    }
+                    drop(pull_tx);
+                    return;
+                }
+            }
+        }
+        None => None,
+    };
     let (pull_tx, pull_rx) = ws_pull_channel();
     ws_pull_register(id, pull_rx);
     if cell.is_empty() {
@@ -610,6 +633,7 @@ pub(super) fn op_ws_bind_target(
                 target: Some(target),
                 // `scope` names the target, which keeps its own route.
                 facet: None,
+                loaded,
                 reply: tx,
             })
             .is_ok()

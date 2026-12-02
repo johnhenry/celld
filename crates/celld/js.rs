@@ -7851,6 +7851,8 @@ fn op_loader_fetch(
         .map(|entry| entry.state.clone());
     let gate = egress_gate_request(&event_context(scope), celld_logic::Channel::Service);
     let stream_service = http_stream_service();
+    // Only this request may claim a socket the loaded Worker answers with.
+    let claimant = loaded_claimant(scope);
     let async_id = asyncrt::enqueue(async move {
         let mut cancel_guard = cancel_guard;
         // The child's own `IoContext` has an empty egress stack, so nothing
@@ -7907,13 +7909,16 @@ fn op_loader_fetch(
         let mut response = response;
         // A loaded Worker's own 101: its socket lives in the loaded isolate, so
         // the caller gets a join target for it (denoland/celld#305). The socket
-        // is parked for the caller's claim and holds the loaded Worker
+        // is parked for this request's claim and holds the loaded Worker
         // resident until it is released. A Durable Object's 101 that the loaded
         // Worker forwards is already a target and passes through.
         match response.websocket.take() {
             Some(HttpResponseWebSocket::Worker(worker)) => {
-                let guard = crate::ws_registry::LoadedSocketGuard::new(Box::new(keep_resident));
-                let target = crate::ws_registry::stash_loaded_websocket(worker, guard);
+                let target = crate::ws_registry::stash_loaded_websocket(
+                    worker,
+                    Box::new(keep_resident),
+                    claimant,
+                );
                 response.websocket = Some(HttpResponseWebSocket::Cell(target));
             }
             other => response.websocket = other,
@@ -11813,6 +11818,14 @@ impl Drop for CurrentGuard {
 /// exactly the semantics it had when the stack lived in JS, one per isolate.
 /// Isolation is a property of *installing* a context, so it arrives with the
 /// paths that need it rather than being retrofitted to every caller at once.
+/// The request running this turn, as the one allowed to claim the socket of a
+/// loaded Worker it fetched (`ws_registry::stash_loaded_websocket`).
+fn loaded_claimant(scope: &mut v8::PinScope) -> crate::ws_registry::LoadedClaimant {
+    let isolate: Arc<dyn std::any::Any + Send + Sync> = actor_runtime_state(scope);
+    let request: Arc<dyn std::any::Any + Send + Sync> = current_context();
+    crate::ws_registry::LoadedClaimant::new(Arc::downgrade(&isolate), Arc::downgrade(&request))
+}
+
 fn current_context() -> Arc<IoContext> {
     CURRENT.with(|current| {
         let mut current = current.borrow_mut();
@@ -12737,15 +12750,18 @@ fn read_response(scope: &mut v8::PinScope, ret: v8::Local<v8::Value>) -> Result<
     }
     let websocket = match (ws, worker_ws) {
         // A loaded Worker's 101 handed straight back out by its caller: the
-        // target names the loaded socket, which is parked in the stash. The
-        // top-level upgrade then owns that socket directly, as for a Worker
-        // that made it itself. An empty scope never names a cell.
-        (Some(target), None) => match (target.tunnel, target.scope.is_empty()) {
-            (None, true) => Some(match crate::ws_registry::take_loaded_websocket(target.id) {
-                Some(worker) => HttpResponseWebSocket::Worker(worker),
-                None => HttpResponseWebSocket::Cell(target),
-            }),
-            _ => Some(HttpResponseWebSocket::Cell(target)),
+        // target's token names the loaded socket, which is parked in the
+        // stash for the request that fetched it -- the one answering here.
+        // The top-level upgrade then owns that socket directly, as for a
+        // Worker that made it itself.
+        (Some(target), None) => match target.loaded.as_deref() {
+            Some(token) => Some(HttpResponseWebSocket::Worker(
+                crate::ws_registry::take_loaded_websocket(token, &loaded_claimant(scope))
+                    .ok_or_else(|| {
+                        anyhow!("the loaded Worker's WebSocket is no longer available")
+                    })?,
+            )),
+            None => Some(HttpResponseWebSocket::Cell(target)),
         },
         (None, Some(worker)) => Some(HttpResponseWebSocket::Worker(worker)),
         (None, None) => None,

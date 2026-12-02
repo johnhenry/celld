@@ -1,5 +1,5 @@
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
-// Modified by John Henry (johnhenry/celld fork): sockets of loaded Workers are stashed for their caller (denoland/celld#305).
+// Modified by John Henry (johnhenry/celld fork): sockets of loaded Workers are stashed for their caller (denoland/celld#305), under a random claim token bound to the request that made the loader fetch.
 
 //! The WebSocket registry: the sockets an instance holds, the frames waiting
 //! to leave, and the isolate-polled input queues. Engine-neutral; the V8 ops
@@ -37,6 +37,10 @@ pub struct OutboundWsReq {
     /// op derives it from the running event, so the socket routes through
     /// the facet's root and never names the facet as a cell.
     pub facet: Option<FacetSocket>,
+    /// A loaded Worker's socket, already claimed from the stash on the JS
+    /// thread by the request that made the loader fetch. The host joins the
+    /// caller's socket to it instead of following `target`.
+    pub loaded: Option<WorkerWebSocket>,
     pub reply: tokio::sync::oneshot::Sender<Result<OutboundWsOpen>>,
 }
 
@@ -475,7 +479,7 @@ impl Drop for WorkerWebSocket {
 /// logs: sockets stashed and not yet claimed, and sockets open (stashed or
 /// claimed and not yet released).
 static LOADED_OPEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-static LOADED_SOCKETS: std::sync::OnceLock<std::sync::Mutex<HashMap<u64, WorkerWebSocket>>> =
+static LOADED_SOCKETS: std::sync::OnceLock<std::sync::Mutex<HashMap<String, StashedLoaded>>> =
     std::sync::OnceLock::new();
 
 /// How long a stashed loaded-Worker socket waits for its caller to claim it
@@ -484,15 +488,49 @@ static LOADED_SOCKETS: std::sync::OnceLock<std::sync::Mutex<HashMap<u64, WorkerW
 /// loader fetch and the claim would otherwise leave it for ever.
 const LOADED_CLAIM_TTL: std::time::Duration = std::time::Duration::from_secs(60);
 
-fn loaded_sockets() -> &'static std::sync::Mutex<HashMap<u64, WorkerWebSocket>> {
+fn loaded_sockets() -> &'static std::sync::Mutex<HashMap<String, StashedLoaded>> {
     LOADED_SOCKETS.get_or_init(Default::default)
+}
+
+/// A parked loaded-Worker socket and the one request allowed to claim it.
+struct StashedLoaded {
+    worker: WorkerWebSocket,
+    claimant: LoadedClaimant,
+}
+
+type AnyWeak = std::sync::Weak<dyn std::any::Any + Send + Sync>;
+
+/// The request that made a loader fetch: its isolate and its request
+/// context, compared by identity. Weak references keep both allocations
+/// from being reused while the stash entry exists, so a later request can
+/// never be mistaken for this one, and they hold neither alive.
+#[derive(Clone)]
+pub struct LoadedClaimant {
+    isolate: AnyWeak,
+    request: AnyWeak,
+}
+
+impl LoadedClaimant {
+    pub fn new(isolate: AnyWeak, request: AnyWeak) -> Self {
+        Self { isolate, request }
+    }
+
+    fn same(&self, other: &Self) -> bool {
+        fn address(weak: &AnyWeak) -> *const () {
+            weak.as_ptr() as *const ()
+        }
+        address(&self.isolate) == address(&other.isolate)
+            && address(&self.request) == address(&other.request)
+    }
 }
 
 /// Rides on a loaded Worker's socket: keeps the loaded Worker resident for as
 /// long as the socket exists (the loader's own reference can be dropped by
 /// the caller at any time), and counts the socket out when it is released.
+/// A socket handed on through a second loader fetch keeps every Worker it
+/// passed through resident, not only the last one.
 pub struct LoadedSocketGuard {
-    _loaded: Box<dyn std::any::Any + Send + Sync>,
+    _loaded: Vec<Box<dyn std::any::Any + Send + Sync>>,
 }
 
 impl LoadedSocketGuard {
@@ -504,7 +542,13 @@ impl LoadedSocketGuard {
             open,
             "loaded Worker socket opened"
         );
-        Self { _loaded: loaded }
+        Self {
+            _loaded: vec![loaded],
+        }
+    }
+
+    fn hold(&mut self, loaded: Box<dyn std::any::Any + Send + Sync>) {
+        self._loaded.push(loaded);
     }
 }
 
@@ -530,16 +574,45 @@ pub fn loaded_websocket_counts() -> (usize, usize) {
     )
 }
 
-/// Park a loaded Worker's 101 socket until its caller claims it. The caller's
-/// isolate gets only the socket's id as a join target.
-pub fn stash_loaded_websocket(mut worker: WorkerWebSocket, guard: LoadedSocketGuard) -> WsTarget {
+/// 128 random bits as hex: the stash key, never derived from a socket id.
+fn loaded_claim_token() -> String {
+    let mut bytes = [0u8; 16];
+    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut bytes);
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Mark `worker` as a loaded Worker's socket that keeps `resident` alive.
+/// A socket that already carries a guard (it crossed an earlier loader fetch)
+/// keeps it and holds `resident` too, so no Worker it passed through loses
+/// its residency.
+fn keep_resident(worker: &mut WorkerWebSocket, resident: Box<dyn std::any::Any + Send + Sync>) {
+    match worker.keepalive.as_mut() {
+        Some(guard) => guard.hold(resident),
+        None => worker.keepalive = Some(LoadedSocketGuard::new(resident)),
+    }
+}
+
+/// Park a loaded Worker's 101 socket until the request that made the loader
+/// fetch claims it. That request's isolate gets a join target that names the
+/// socket by a fresh random token; only `claimant` can redeem it.
+pub fn stash_loaded_websocket(
+    mut worker: WorkerWebSocket,
+    resident: Box<dyn std::any::Any + Send + Sync>,
+    claimant: LoadedClaimant,
+) -> WsTarget {
     let id = worker.id;
-    worker.keepalive = Some(guard);
-    let replaced = loaded_sockets().lock().unwrap().insert(id, worker);
+    keep_resident(&mut worker, resident);
+    let token = loaded_claim_token();
+    let replaced = loaded_sockets()
+        .lock()
+        .unwrap()
+        .insert(token.clone(), StashedLoaded { worker, claimant });
     drop(replaced);
+    let expiring = token.clone();
     asyncrt::op_handle().spawn(async move {
         tokio::time::sleep(LOADED_CLAIM_TTL).await;
-        if let Some(unclaimed) = take_loaded_websocket(id) {
+        let unclaimed = loaded_sockets().lock().unwrap().remove(&expiring);
+        if let Some(unclaimed) = unclaimed {
             tracing::warn!(
                 websocket = id,
                 "a loaded Worker's socket was never claimed; dropping it"
@@ -551,13 +624,19 @@ pub fn stash_loaded_websocket(mut worker: WorkerWebSocket, guard: LoadedSocketGu
         id,
         scope: String::new(),
         tunnel: None,
+        loaded: Some(token),
     }
 }
 
-/// Claim a stashed loaded-Worker socket. `None` when `id` is not one, or it
-/// was already claimed.
-pub fn take_loaded_websocket(id: u64) -> Option<WorkerWebSocket> {
-    loaded_sockets().lock().unwrap().remove(&id)
+/// Claim a stashed loaded-Worker socket. `None` when `token` names none, it
+/// was already claimed, or `claimant` is not the request it was parked for;
+/// in the last case the entry stays for its rightful caller.
+pub fn take_loaded_websocket(token: &str, claimant: &LoadedClaimant) -> Option<WorkerWebSocket> {
+    let mut stash = loaded_sockets().lock().unwrap();
+    if !stash.get(token)?.claimant.same(claimant) {
+        return None;
+    }
+    stash.remove(token).map(|entry| entry.worker)
 }
 
 /// Whether the host still holds an inbound queue for `id`.
@@ -1448,5 +1527,81 @@ pub(crate) fn ws_close_facet(scope: &str, reason: &str) {
         .collect();
     for id in ids {
         registry.emit(id, WsOut::Close(1001, reason.to_string()));
+    }
+}
+
+#[cfg(test)]
+mod loaded_stash_tests {
+    use super::*;
+
+    fn worker(id: u64) -> WorkerWebSocket {
+        let (inbound, _receiver) = ws_pull_channel();
+        WorkerWebSocket {
+            id,
+            inbound,
+            keepalive: None,
+        }
+    }
+
+    fn claimant(isolate: &Arc<u8>, request: &Arc<u8>) -> LoadedClaimant {
+        LoadedClaimant::new(
+            Arc::downgrade(isolate) as AnyWeak,
+            Arc::downgrade(request) as AnyWeak,
+        )
+    }
+
+    #[test]
+    fn only_the_request_that_fetched_claims_a_stashed_socket() {
+        let (isolate, request) = (Arc::new(1u8), Arc::new(2u8));
+        let (other_isolate, other_request) = (Arc::new(3u8), Arc::new(4u8));
+        let token = loaded_claim_token();
+        loaded_sockets().lock().unwrap().insert(
+            token.clone(),
+            StashedLoaded {
+                worker: worker(900_001),
+                claimant: claimant(&isolate, &request),
+            },
+        );
+        // Another request in the same isolate, the same request id seen from
+        // another isolate, and a stranger all get nothing, and the entry stays.
+        for wrong in [
+            claimant(&isolate, &other_request),
+            claimant(&other_isolate, &request),
+            claimant(&other_isolate, &other_request),
+        ] {
+            assert!(take_loaded_websocket(&token, &wrong).is_none());
+            assert!(loaded_sockets().lock().unwrap().contains_key(&token));
+        }
+        // A token that was never issued names nothing.
+        assert!(take_loaded_websocket("900001", &claimant(&isolate, &request)).is_none());
+        let taken = take_loaded_websocket(&token, &claimant(&isolate, &request));
+        assert_eq!(taken.map(|worker| worker.id()), Some(900_001));
+        assert!(take_loaded_websocket(&token, &claimant(&isolate, &request)).is_none());
+    }
+
+    #[test]
+    fn a_socket_handed_on_keeps_every_worker_it_crossed_resident() {
+        let mut socket = worker(900_002);
+        let first = Arc::new(());
+        let second = Arc::new(());
+        keep_resident(&mut socket, Box::new(first.clone()));
+        keep_resident(&mut socket, Box::new(second.clone()));
+        assert_eq!(
+            Arc::strong_count(&first),
+            2,
+            "the first Worker lost its residency"
+        );
+        assert_eq!(Arc::strong_count(&second), 2);
+        drop(socket);
+        assert_eq!(Arc::strong_count(&first), 1);
+        assert_eq!(Arc::strong_count(&second), 1);
+    }
+
+    #[test]
+    fn claim_tokens_are_128_random_bits() {
+        let (one, two) = (loaded_claim_token(), loaded_claim_token());
+        assert_eq!(one.len(), 32);
+        assert!(one.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        assert_ne!(one, two);
     }
 }

@@ -1,4 +1,5 @@
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
+// Modified by John Henry (johnhenry/celld fork), 2026: a loaded Worker's WebSocket target carries a claim token (fork patch: loaded WebSocket handoff). See FORK.md.
 
 //! Engine-neutral types and helpers that the cell runtimes and the host
 //! share. Nothing here touches V8; `crate::js`, `crate::runtime` and
@@ -108,6 +109,11 @@ pub struct WsTarget {
     /// survive the isolate round trip, so it serializes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tunnel: Option<u64>,
+    /// The claim token of a loaded (Worker Loader) Worker's socket parked in
+    /// `ws_registry`'s stash: 128 random bits, unrelated to any socket id, and
+    /// good only for the request that made the loader fetch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loaded: Option<String>,
 }
 
 pub enum HttpResponseWebSocket {
