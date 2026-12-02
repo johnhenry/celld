@@ -1,3 +1,4 @@
+// Modified by John Henry (johnhenry/celld fork): a loaded Worker's 101 carries its webSocket target to the caller (denoland/celld#305).
 // Modified by John Henry (johnhenry/celld fork), 2026: a FixedLengthStream response body implies Content-Length (fork patch: streamed Content-Length). See FORK.md.
 // The DO object model and the Cloudflare-compatible runtime surface, run
 // once per isolate by `js.rs::install_harness` after the Web-API prelude.
@@ -3281,7 +3282,9 @@ __celld.__makeLoader = () => {
           ? new CelldHttpBodyStream(r.streamId)
           : r.body !== undefined ? r.body : Uint8Array.from(r.bodyBytes || []);
         return __wrapServiceResponse(
-          new Response(responseBody, { status: r.status, headers: r.headers }),
+          new Response(responseBody, { status: r.status, headers: r.headers,
+            // A 101 carries its socket as a join target (denoland/celld#305).
+            __wsTarget: r.wsTarget }),
           req.url);
       },
     };

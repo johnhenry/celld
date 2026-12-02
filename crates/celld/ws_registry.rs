@@ -1,4 +1,5 @@
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
+// Modified by John Henry (johnhenry/celld fork): sockets of loaded Workers are stashed for their caller (denoland/celld#305).
 
 //! The WebSocket registry: the sockets an instance holds, the frames waiting
 //! to leave, and the isolate-polled input queues. Engine-neutral; the V8 ops
@@ -449,6 +450,8 @@ pub fn ws_pull_unregister(id: u64) {
 pub struct WorkerWebSocket {
     pub(crate) id: u64,
     pub(crate) inbound: WsPullSender,
+    /// Set for a loaded Worker's socket while it is stashed or claimed.
+    pub(crate) keepalive: Option<LoadedSocketGuard>,
 }
 
 impl WorkerWebSocket {
@@ -466,6 +469,95 @@ impl Drop for WorkerWebSocket {
         ws_pull_unregister(self.id);
         ws_unregister(self.id);
     }
+}
+
+/// Counts for the sockets of loaded (Worker Loader) Workers, for tests and
+/// logs: sockets stashed and not yet claimed, and sockets open (stashed or
+/// claimed and not yet released).
+static LOADED_OPEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static LOADED_SOCKETS: std::sync::OnceLock<std::sync::Mutex<HashMap<u64, WorkerWebSocket>>> =
+    std::sync::OnceLock::new();
+
+/// How long a stashed loaded-Worker socket waits for its caller to claim it
+/// (by binding the caller's end, or by returning the response to its own
+/// client) before it is dropped. A caller whose isolate dies between the
+/// loader fetch and the claim would otherwise leave it for ever.
+const LOADED_CLAIM_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+
+fn loaded_sockets() -> &'static std::sync::Mutex<HashMap<u64, WorkerWebSocket>> {
+    LOADED_SOCKETS.get_or_init(Default::default)
+}
+
+/// Rides on a loaded Worker's socket: keeps the loaded Worker resident for as
+/// long as the socket exists (the loader's own reference can be dropped by
+/// the caller at any time), and counts the socket out when it is released.
+pub struct LoadedSocketGuard {
+    _loaded: Box<dyn std::any::Any + Send + Sync>,
+}
+
+impl LoadedSocketGuard {
+    pub fn new(loaded: Box<dyn std::any::Any + Send + Sync>) -> Self {
+        let open = LOADED_OPEN.fetch_add(1, Ordering::SeqCst) + 1;
+        tracing::info!(
+            event = "loaded_websocket",
+            state = "opened",
+            open,
+            "loaded Worker socket opened"
+        );
+        Self { _loaded: loaded }
+    }
+}
+
+impl Drop for LoadedSocketGuard {
+    fn drop(&mut self) {
+        let open = LOADED_OPEN.fetch_sub(1, Ordering::SeqCst) - 1;
+        let stashed = loaded_sockets().lock().unwrap().len();
+        tracing::info!(
+            event = "loaded_websocket",
+            state = "released",
+            open,
+            stashed,
+            "loaded Worker socket released"
+        );
+    }
+}
+
+/// `(stashed, open)` for the sockets of loaded Workers.
+pub fn loaded_websocket_counts() -> (usize, usize) {
+    (
+        loaded_sockets().lock().unwrap().len(),
+        LOADED_OPEN.load(Ordering::SeqCst),
+    )
+}
+
+/// Park a loaded Worker's 101 socket until its caller claims it. The caller's
+/// isolate gets only the socket's id as a join target.
+pub fn stash_loaded_websocket(mut worker: WorkerWebSocket, guard: LoadedSocketGuard) -> WsTarget {
+    let id = worker.id;
+    worker.keepalive = Some(guard);
+    let replaced = loaded_sockets().lock().unwrap().insert(id, worker);
+    drop(replaced);
+    asyncrt::op_handle().spawn(async move {
+        tokio::time::sleep(LOADED_CLAIM_TTL).await;
+        if let Some(unclaimed) = take_loaded_websocket(id) {
+            tracing::warn!(
+                websocket = id,
+                "a loaded Worker's socket was never claimed; dropping it"
+            );
+            drop(unclaimed);
+        }
+    });
+    WsTarget {
+        id,
+        scope: String::new(),
+        tunnel: None,
+    }
+}
+
+/// Claim a stashed loaded-Worker socket. `None` when `id` is not one, or it
+/// was already claimed.
+pub fn take_loaded_websocket(id: u64) -> Option<WorkerWebSocket> {
+    loaded_sockets().lock().unwrap().remove(&id)
 }
 
 /// Whether the host still holds an inbound queue for `id`.
