@@ -1,5 +1,5 @@
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
-// Modified by John Henry (johnhenry/celld fork): the dev store (`celld dev`) deletes the live epoch's L0 objects once a fold has merged them into L1 (denoland/celld#303).
+// Modified by John Henry (johnhenry/celld fork): the dev store (`celld dev`) deletes the live epoch's L0 objects once a fold has merged them into L1 (denoland/celld#303). A trim never runs while a handoff pauses compaction, and a paged handoff waits out a running round (fork patch: live-epoch L0 trim).
 // Portions adapted from Cello (github.com/ryuzcorp/cello) commit a10eebd, Copyright Ryuz Corp, Apache-2.0.
 
 //! In-process replication backend built on `celld-ltx`.
@@ -3755,19 +3755,27 @@ impl LtxRepl {
         &self,
         handle: &CellHandle,
     ) -> anyhow::Result<(Option<HandoffSnapshot>, Option<HandoffCompactionPause>)> {
-        // A paged activation's local file is sparse. The snapshot page
-        // collector reads non-WAL pages from the file directly, so a handoff
-        // snapshot built here would publish hole-zeros as authoritative data.
-        // Skip it; the eviction then proves durability through the L0 chain,
-        // which is complete by construction (every write synced through WAL).
-        if handle.paged_vfs.is_some() {
-            return Ok((None, None));
-        }
         let pause = HandoffCompactionPause::new(handle);
         let _compaction_run = match &handle.compaction {
             Some(compaction) => Some(compaction.run.lock().await),
             None => None,
         };
+        // A paged activation's local file is sparse. The snapshot page
+        // collector reads non-WAL pages from the file directly, so a handoff
+        // snapshot built here would publish hole-zeros as authoritative data.
+        // Skip it; the eviction then proves durability through the L0 chain,
+        // which is complete by construction (every write synced through WAL).
+        //
+        // It still pauses compaction and waits out a running round first, as
+        // the other paths do (fork patch: live-epoch L0 trim). A round's
+        // live-epoch L0 trim runs under the run lock, so once this lock is
+        // held no trim is deleting objects, and every later round sees the
+        // pause and stops before it folds or trims. Returning before the lock
+        // let a fold and its trim overlap the L0-chain proof and the next
+        // activation's listing of the epoch.
+        if handle.paged_vfs.is_some() {
+            return Ok((None, pause));
+        }
         // A declined snapshot still pauses compaction and waits out a running
         // round, so the retry of a failed attempt, or a later eviction after
         // an abandoned one, holds compaction off exactly as the first attempt
@@ -4483,7 +4491,7 @@ async fn compact_cell(
     // Live-epoch L0 retention (dev store only): the fold just wrote an L1 that
     // covers these L0 objects, so they are redundant. Best-effort: a leftover
     // L0 restores fine, and the next fold retries.
-    if outcome == CompactionOutcome::Advanced && compaction.live_l0_trim {
+    if live_l0_trim_due(outcome, compaction.live_l0_trim, compaction.halted()) {
         trim_compacted_live_l0(compaction).await;
     }
     let failure_pause = if outcome == CompactionOutcome::Failed {
@@ -4559,6 +4567,16 @@ fn live_l0_trim_for_backend(backend: crate::bucket::StorageBackend) -> bool {
     matches!(backend, crate::bucket::StorageBackend::Local)
 }
 
+/// Whether a round ends with the live-epoch L0 trim: only after a fold that
+/// advanced, on a store that trims, and never once the replica closed or a
+/// handoff paused compaction. A handoff reads the epoch's objects (its L0-chain
+/// proof, the next activation's listing) and must not see them change under
+/// it; `prepare_handoff_snapshot` also waits for the run lock, which a round
+/// holds through its trim.
+fn live_l0_trim_due(outcome: CompactionOutcome, live_l0_trim: bool, halted: bool) -> bool {
+    outcome == CompactionOutcome::Advanced && live_l0_trim && !halted
+}
+
 /// The L0 objects of a live epoch that L1 already covers.
 ///
 /// `l1` must hold the epoch's L1 listing. Coverage is the contiguous L1 chain
@@ -4613,7 +4631,9 @@ async fn trim_compacted_live_l0(compaction: &CellCompaction) {
         }
     };
     let candidates = live_l0_trim_candidates(&l0, &l1, compaction.base_txid);
-    if candidates.is_empty() {
+    // A handoff that paused compaction during the listing gets the epoch as
+    // listed: the objects stay for the next fold.
+    if candidates.is_empty() || compaction.halted() {
         return;
     }
     match client.delete_ltx_files(&candidates).await {
@@ -5710,6 +5730,29 @@ mod live_l0_trim_tests {
         let l1 = vec![file(1, 6, 8), file(1, 1, 3)];
         let doomed = live_l0_trim_candidates(&l0, &l1, 1);
         assert_eq!(spans(&doomed), vec![(1, 1), (2, 2), (3, 3)]);
+    }
+
+    #[test]
+    fn a_one_transaction_hole_in_the_l1_chain_stops_coverage() {
+        let l0: Vec<_> = (1..=9).map(|t| file(0, t, t)).collect();
+        // L1 holds 1-3 and 5-8; txid 4 is missing, so only 1-3 is covered and
+        // 4-9 stay.
+        let l1 = vec![file(1, 5, 8), file(1, 1, 3)];
+        let doomed = live_l0_trim_candidates(&l0, &l1, 1);
+        assert_eq!(spans(&doomed), vec![(1, 1), (2, 2), (3, 3)]);
+    }
+
+    #[test]
+    fn a_trim_runs_only_after_an_advancing_fold_that_no_handoff_paused() {
+        use CompactionOutcome::*;
+        assert!(live_l0_trim_due(Advanced, true, false));
+        // A handoff paused compaction (or the replica closed): the epoch's
+        // objects must not change under the handoff.
+        assert!(!live_l0_trim_due(Advanced, true, true));
+        assert!(!live_l0_trim_due(Advanced, false, false));
+        for outcome in [Current, Failed, Cancelled] {
+            assert!(!live_l0_trim_due(outcome, true, false), "{outcome:?}");
+        }
     }
 
     #[test]

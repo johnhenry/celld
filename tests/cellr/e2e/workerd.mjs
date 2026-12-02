@@ -12,10 +12,17 @@ import { freePort, request, sleep } from "./lib.mjs";
 const here = path.dirname(fileURLToPath(import.meta.url));
 export const WORKERD = process.env.WORKERD || "";
 
-export async function bootWorkerd(name, { readyPath = "/health" } = {}) {
+// `replace` fills __KEY__ placeholders as lib.mjs boot() does; `network`
+// lets the Worker fetch() loopback and private addresses (workerd allows only
+// public ones by default).
+export async function bootWorkerd(name, { readyPath = "/health", replace = {}, network = false } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), `cellr-workerd-${name}-`));
   const src = path.join(here, "fixtures", name);
-  for (const f of fs.readdirSync(src)) fs.copyFileSync(path.join(src, f), path.join(dir, f));
+  for (const f of fs.readdirSync(src)) {
+    let text = fs.readFileSync(path.join(src, f), "utf8");
+    for (const [k, v] of Object.entries(replace)) text = text.replaceAll(`__${k}__`, String(v));
+    fs.writeFileSync(path.join(dir, f), text);
+  }
   const wrangler = JSON.parse(fs.readFileSync(path.join(dir, "wrangler.json"), "utf8"));
   const port = await freePort();
   fs.writeFileSync(path.join(dir, "config.capnp"), `using Workerd = import "/workerd/workerd.capnp";
@@ -23,8 +30,9 @@ const config :Workerd.Config = (
   services = [(name = "main", worker = (
     modules = [(name = "${wrangler.main}", esModule = embed "${wrangler.main}")],
     compatibilityDate = "${wrangler.compatibility_date}",
-    compatibilityFlags = ${JSON.stringify(wrangler.compatibility_flags ?? [])},
-  ))],
+    compatibilityFlags = ${JSON.stringify(wrangler.compatibility_flags ?? [])},${network ? `
+    globalOutbound = "net",` : ""}
+  ))${network ? `, (name = "net", network = (allow = ["public", "private", "local"]))` : ""}],
   sockets = [(name = "http", address = "127.0.0.1:${port}", http = (), service = "main")],
 );
 `);

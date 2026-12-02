@@ -1,5 +1,5 @@
 // Modified by John Henry (johnhenry/celld fork): a loaded Worker's 101 carries its webSocket target to the caller (denoland/celld#305).
-// Modified by John Henry (johnhenry/celld fork), 2026: a FixedLengthStream response body implies Content-Length (fork patch: streamed Content-Length); a CryptoKey clones through crypto.js's internal key factory (fork patch: Web Crypto key checks). See FORK.md.
+// Modified by John Henry (johnhenry/celld fork), 2026: a streamed response body's Content-Length is the body's own length (FixedLengthStream, expectedLength, or an untouched host body), never a Worker-set header (fork patch: streamed Content-Length); a CryptoKey clones through crypto.js's internal key factory (fork patch: Web Crypto key checks). See FORK.md.
 // The DO object model and the Cloudflare-compatible runtime surface, run
 // once per isolate by `js.rs::install_harness` after the Web-API prelude.
 // Lived as a 4,000-line raw string inside js.rs until 2026-07-29; it is a
@@ -229,17 +229,56 @@ class CelldHttpBodyStream extends ReadableStream {
   }
   tee() {
     if (this.locked) throw new TypeError("ReadableStream is locked");
+    // Both branches carry the whole body, so they keep its length.
+    const length = __knownBodyLength(this);
     this._locked = true;
     this._disturbed = true;
     const [left, right] = JSON.parse(
       __http_stream_tee(this.__celldStreamId),
     );
-    return [
+    const branches = [
       new CelldHttpBodyStream(left),
       new CelldHttpBodyStream(right),
     ];
+    for (const branch of branches) branch.__celldHostLength = length;
+    return branches;
   }
 }
+// The length of a host body (a fetch() response, an incoming request, a
+// service or Durable Object answer) is the Content-Length its producer
+// declared, taken when the first Request or Response wraps the stream -- the
+// one built from the producer's own headers -- as workerd's tryGetLength() on
+// a native body. A header a Worker sets on a later wrapper never changes it
+// (fork patch: streamed Content-Length). A Response resolves it at once; a
+// Request keeps itself as the source and is read only if the length is
+// asked for, so an incoming request never parses its headers for this.
+const __declaredLength = (value) =>
+  typeof value === "string" && /^[0-9]+$/.test(value) &&
+    Number.isSafeInteger(Number(value))
+    ? Number(value)
+    : null;
+const __adoptHostLength = (stream, owner) => {
+  if (stream === null || stream.__celldStreamId === undefined ||
+      stream.__celldHostLength !== undefined) return;
+  stream.__celldHostLength = owner instanceof Response
+    ? __declaredLength(owner.headers.get("content-length"))
+    : owner;
+};
+// What workerd's tryGetLength() answers for a body: a FixedLengthStream's
+// length, a ReadableStream source's `expectedLength`, a buffered body's
+// size, or a host body's declared length. A body already read from has no
+// known length left. `null` = unknown (the body goes out chunked).
+const __knownBodyLength = (body) => {
+  if (body === null || body === undefined || body._disturbed) return null;
+  const expected = body._expectedLength;
+  if (Number.isSafeInteger(expected) && expected >= 0) return expected;
+  let length = body.__celldHostLength;
+  if (length !== null && typeof length === "object") {
+    length = body.__celldHostLength =
+      __declaredLength(length.headers.get("content-length"));
+  }
+  return typeof length === "number" ? length : null;
+};
 // Body streams expose the standard constructor to consumers. In particular,
 // the Python Workers SDK validates JS body types by constructor.name.
 // Keep the internal prototypes and their specialized read/tee behavior.
@@ -289,6 +328,7 @@ globalThis.Response = class Response {
     this.headers = new Headers(init.headers);
     if (typed && typed.type && !this.headers.has("content-type"))
       this.headers.set("content-type", typed.type);
+    __adoptHostLength(stream, this);
     this.webSocket = init.webSocket ?? null;
     this._wsTarget = init.__wsTarget || init._wsTarget || null;
     this.ok = this.status >= 200 && this.status <= 299;
@@ -466,6 +506,7 @@ globalThis.Request = class Request {
       ? stream
       : ["GET", "HEAD"].includes(this.method)
         ? null : new CelldBodyStream(this);
+    __adoptHostLength(stream, this);
     this.redirect = String(init.redirect === undefined
       ? (prior ? prior.redirect : "follow")
       : init.redirect);
@@ -11477,6 +11518,8 @@ __celld.__readResponse = (r) => {
       server._flushPending();
     }
   }
+  // Taken before the bridge below starts reading the body.
+  const bodyLength = r._bodyBytes === null ? __knownBodyLength(r.body) : null;
   const bodyStreamId = r._bodyBytes === null
     ? typeof r.body?.__celldStreamId === "number" &&
         !r.__celldRequestControllers
@@ -11487,14 +11530,22 @@ __celld.__readResponse = (r) => {
       )
     : 0;
   if (bodyStreamId) {
-    const outHeaders = Array.from(r.headers);
-    // A FixedLengthStream body implies Content-Length, as in workerd (fork patch:
-    // streamed Content-Length). The host forwards a valid Content-Length on a streamed body.
-    const declared = r.body?._expectedLength;
-    if (Number.isSafeInteger(declared) && declared >= 0 &&
-        !r.headers.has("content-length") &&
-        !r.headers.has("transfer-encoding"))
-      outHeaders.push(["content-length", String(declared)]);
+    // Match workerd: a streamed body goes out with its own length (see
+    // __knownBodyLength) or chunked, never with a Content-Length the Worker
+    // set -- that value is not the body's length once the body is a plain
+    // or transformed stream (an HTMLRewriter output, a pipeThrough(), a
+    // DecompressionStream), and the host would cut a longer body short or
+    // abort a shorter one (fork patch: streamed Content-Length). The
+    // Worker's own value is kept aside for a HEAD answer, which has no body
+    // and keeps it, as on workerd.
+    const outHeaders = [];
+    let declaredLength;
+    for (const entry of r.headers) {
+      if (entry[0] === "content-length") declaredLength = entry[1];
+      else outHeaders.push(entry);
+    }
+    if (bodyLength !== null)
+      outHeaders.push(["content-length", String(bodyLength)]);
     return {
       status: r.status,
       bodyBytes: new Uint8Array(),
@@ -11502,6 +11553,7 @@ __celld.__readResponse = (r) => {
       headersJson: JSON.stringify(outHeaders),
       wsTargetJson: JSON.stringify(wsTarget),
       workerSocketId,
+      declaredLength,
     };
   }
   const bytes = r._bodyBytes;

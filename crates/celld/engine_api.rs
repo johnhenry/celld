@@ -1,4 +1,5 @@
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
+// Modified by John Henry (johnhenry/celld fork), 2026: HttpResponse carries a Worker's own Content-Length for a HEAD answer (fork patch: streamed Content-Length). See FORK.md.
 
 //! Engine-neutral types and helpers that the cell runtimes and the host
 //! share. Nothing here touches V8; `crate::js`, `crate::runtime` and
@@ -133,6 +134,11 @@ pub struct HttpResponse {
     /// response behind the proof of another handler's commit. `None` when the
     /// cell holds no handler write, or the response has no cell storage.
     pub observed_position: Option<u64>,
+    /// The Content-Length a Worker set on a streamed response. The streamed
+    /// body goes out with its own length or chunked, never with this value;
+    /// only a HEAD answer, which has no body, keeps it (as workerd does).
+    /// `None` when the Worker set none or the response is not a Worker's.
+    pub head_content_length: Option<String>,
 }
 
 /// The encoding that the queue producer selected for one message body.
