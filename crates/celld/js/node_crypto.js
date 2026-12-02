@@ -1,3 +1,4 @@
+// Modified by John Henry (johnhenry/celld fork), 2026: keys are built and read through crypto.js's internal key factory (fork patch: Web Crypto key checks). See FORK.md.
 // node:crypto for celld -- a port of Workerd's implementation at commit
 // 191a27f941300dd8956f2afeb66c10a651108c0b. Copyright (c) 2017-2022
 // Cloudflare, Inc. (Apache-2.0), itself adapted from Node.js (Joyent and
@@ -321,7 +322,7 @@
       this.info = info;
       // key: bytes, or a CryptoKey (from a KeyObject or WebCrypto).
       this.key = copyU8(
-        key instanceof CryptoKey ? key.__celldMaterial.bytes : key);
+        key instanceof CryptoKey ? __celld.$$cryptoKeyMaterial(key).bytes : key);
       this.chunks = [];
     }
     update(data) {
@@ -480,14 +481,15 @@
   const keyEquals = (a, b) => {
     if (a === b) return true;
     if (!a.extractable || !b.extractable) return false;
-    const ab = a.__celldMaterial?.bytes, bb = b.__celldMaterial?.bytes;
+    const ab = __celld.$$cryptoKeyMaterial(a)?.bytes;
+    const bb = __celld.$$cryptoKeyMaterial(b)?.bytes;
     if (!ab || !bb || ab.byteLength !== bb.byteLength) return false;
     let diff = 0;
     for (let i = 0; i < ab.byteLength; i++) diff |= ab[i] ^ bb[i];
     return diff === 0;
   };
   const keyMaterial = (key) => {
-    const bytes = key.__celldMaterial?.bytes;
+    const bytes = __celld.$$cryptoKeyMaterial(key)?.bytes;
     if (!bytes) {
       throw new Error(
         "key material is not exportable through node:crypto yet");
@@ -628,7 +630,7 @@
         String(error?.message ?? error).replace(/^crypto: /, ""));
     }
   };
-  const asymmetricMaterial = (key) => key.__celldMaterial ?? {};
+  const asymmetricMaterial = (key) => __celld.$$cryptoKeyMaterial(key) ?? {};
   // The generation op does not carry a curve yet, so it always generates
   // P-256. Keep that limitation separate from imported-key conversion, which
   // accepts every curve that the shared Web Crypto implementation parses.
@@ -682,7 +684,7 @@
       WEB_CRYPTO_ALGORITHM[result.keyType], null, result.keyType,
       result.details);
     return KeyObject.from(
-      new CryptoKey(visibility, algorithm, true, [], material));
+      __celld.$$makeCryptoKey(visibility, algorithm, true, [], material));
   }
 
   class AsymmetricKeyObject extends KeyObject {
@@ -730,7 +732,7 @@
         throw new DOMException(
           `Invalid ${this.type} key usages`, "SyntaxError");
       }
-      return new CryptoKey(
+      return __celld.$$makeCryptoKey(
         this.type,
         __celld.$$keyAlgorithm(
           requestedName, algorithm, material.keyType, material.details),
@@ -771,7 +773,7 @@
     // inputs stay owned by the caller -- key material must be immutable.
     const bytes = copyU8(
       typeof key === "string" ? Buffer.from(key, encoding) : key);
-    const handle = new CryptoKey(
+    const handle = __celld.$$makeCryptoKey(
       "secret", { name: "secret" }, true, [], { bytes });
     return KeyObject.from(handle);
   }

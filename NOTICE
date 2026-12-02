@@ -31,6 +31,11 @@ Portions from Cello (github.com/ryuzcorp/cello), Copyright Ryuz Corp,
 Apache-2.0: the covering listing index and prefix-bounded LIST in
 crates/celld/local_store.rs (Cello commit 4695c31) and the head-only fetch
 timeout with an idle-bounded response body in crates/celld/http_streams.rs and
-crates/celld/js.rs (Cello commit d0e4168). The files carry Cello's
-"Modified by Ryuz Corp" provenance in their headers. The johnhenry/celld fork's own
+crates/celld/js.rs (Cello commit d0e4168); the Web Crypto key checks and
+CryptoKey internal slots in crates/celld/js/crypto.js, with the RSA-PSS salt
+length in crates/celld/js/crypto.rs (Cello commits a77ec43 and 703b088), and
+the tests adapted from Cello's crypto conformance test and workerd-diff crypto
+corpus in tests/cellr/e2e/cello-crypto.test.mjs and
+tests/cellr/e2e/fixtures/cello-crypto/. The files carry Cello's provenance in
+their headers. The johnhenry/celld fork's own
 modifications are listed in FORK.md.

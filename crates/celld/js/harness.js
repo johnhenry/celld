@@ -1,4 +1,4 @@
-// Modified by John Henry (johnhenry/celld fork), 2026: a FixedLengthStream response body implies Content-Length (fork patch: streamed Content-Length). See FORK.md.
+// Modified by John Henry (johnhenry/celld fork), 2026: a FixedLengthStream response body implies Content-Length (fork patch: streamed Content-Length); a CryptoKey clones through crypto.js's internal key factory (fork patch: Web Crypto key checks). See FORK.md.
 // The DO object model and the Cloudflare-compatible runtime surface, run
 // once per isolate by `js.rs::install_harness` after the Web-API prelude.
 // Lived as a 4,000-line raw string inside js.rs until 2026-07-29; it is a
@@ -10816,7 +10816,7 @@ if (!globalThis.structuredClone) {
       type: data.mimeType,
       lastModified: data.lastModified,
     }),
-    CryptoKey: (data) => new CryptoKey(
+    CryptoKey: (data) => __celld.$$makeCryptoKey(
       data.keyType, data.algorithm, data.extractable, data.usages, data.material),
     DOMException: (data) => {
       const exception = new DOMException(data.message, data.name);
@@ -10884,10 +10884,18 @@ if (!globalThis.structuredClone) {
     // JavaScript traversal, which follows Deno's structured-clone design.
     if (typeof CryptoKey === "function")
       defineHostType(CryptoKey.prototype, function() {
+        // Only a key crypto.js made has material; an object that merely
+        // inherits from CryptoKey.prototype is not a key and does not clone
+        // as one.
+        const material = __celld.$$cryptoKeyMaterial(this);
+        if (material === undefined) {
+          throw new DOMException(
+            "CryptoKey could not be cloned.", "DataCloneError");
+        }
         return {
           type: "CryptoKey", keyType: this.type,
           algorithm: this.algorithm, extractable: this.extractable,
-          usages: this.usages, material: this.__celldMaterial,
+          usages: this.usages, material,
         };
       });
     for (const constructor of [

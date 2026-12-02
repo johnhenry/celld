@@ -1,4 +1,6 @@
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
+// Modified by John Henry (johnhenry/celld fork), 2026: RSA-PSS verification takes the caller's saltLength (fork patch: Web Crypto key checks). See FORK.md.
+// Portions adapted from Cello (github.com/ryuzcorp/cello) commit 703b088, Copyright Ryuz Corp, Apache-2.0.
 
 //! Web Crypto and node:crypto: the key formats and the primitives.
 //!
@@ -861,10 +863,9 @@ fn crypto_operation(operation: &str, args: &serde_json::Value) -> Result<serde_j
             };
             Ok(serde_json::json!({ "ok": ok }))
         }
-        // Web Crypto RSA-PSS. Signing takes the caller's salt length —
-        // the spec makes it an explicit parameter — and verification
-        // recovers the salt length from the signature, which accepts
-        // every salt the signer could legally have used.
+        // Web Crypto RSA-PSS. Both halves take the caller's salt length:
+        // verification with a different salt than the signer used must fail,
+        // as it does on workerd.
         "rsa-pss-sign" => {
             use rsa::pkcs8::DecodePrivateKey;
             use rsa::signature::RandomizedSigner;
@@ -907,11 +908,15 @@ fn crypto_operation(operation: &str, args: &serde_json::Value) -> Result<serde_j
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("SHA-256")
                 .to_string();
+            let salt_len = args
+                .get("saltLength")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0) as usize;
             let key = rsa::RsaPublicKey::from_public_key_der(&key)
                 .map_err(|_| anyhow!("invalid RSA SPKI key"))?;
             macro_rules! verify {
                 ($hash:ty) => {{
-                    let key = rsa::pss::VerifyingKey::<$hash>::new(key);
+                    let key = rsa::pss::VerifyingKey::<$hash>::new_with_salt_len(key, salt_len);
                     rsa::pss::Signature::try_from(signature.as_slice())
                         .map(|signature| key.verify(&data, &signature).is_ok())
                         .unwrap_or(false)
