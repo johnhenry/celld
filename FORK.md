@@ -1,12 +1,21 @@
 # johnhenry/celld
 
-This is John Henry's public fork of [denoland/celld](https://github.com/denoland/celld)
-("self-hosted, distributed Durable Objects"). It exists because upstream has
-had no maintainer activity since 2026-10-21 and pull requests are disabled, and
-downstream users need fixes now.
+This is `johnhenry/celld`, a public fork of
+[denoland/celld](https://github.com/denoland/celld) ("self-hosted, distributed
+Durable Objects") under the same Apache-2.0 license. It exists because upstream
+has had no maintainer activity since 2026-10-21 and pull requests are disabled,
+while downstream users (notably Cellar, John Henry's self-hosted platform) need
+fixes now. The problems behind the patches were reported upstream as issues
+[#302](https://github.com/denoland/celld/issues/302),
+[#303](https://github.com/denoland/celld/issues/303),
+[#304](https://github.com/denoland/celld/issues/304),
+[#305](https://github.com/denoland/celld/issues/305),
+[#328](https://github.com/denoland/celld/issues/328) and
+[#330](https://github.com/denoland/celld/issues/330).
 
 It is a **drop-in replacement**: the binary is still called `celld`, and every
 environment variable, flag, directory layout and storage format is unchanged.
+
 ## License
 
 Apache-2.0, as upstream. `LICENSE` and `NOTICE` are kept intact. Per Apache-2.0
@@ -17,22 +26,29 @@ complete record of modifications.
 
 ## Branches, tags, versions
 
-- `upstream` remote: `https://github.com/denoland/celld`. History is seeded in
-  full; `main` started at upstream tag `v0.6.3` (8702f6d) and is "upstream
-  v0.6.3 plus our commits". Upstream tags are kept.
-- Our builds are versioned `0.6.3-cellr.N` (the `celld` crate version, so
-  `celld --version` reports it). `N` increments with each release; the base
+- `main` is "upstream v0.6.3 (8702f6d) plus our commits"; upstream history and
+  tags are kept so the fork shares history with denoland/celld.
+- Our builds report `0.6.3-cellr.N` (the `celld` crate version, so
+  `celld --version` prints `celld 0.6.3-cellr.N`). The `cellr` suffix is
+  historical (this fork began as a private repository of that name) and is kept
+  so existing installs that validate the version string keep working; future
+  releases may use another suffix. `N` increments with each release; the base
   part follows the upstream release we are based on. Release tags are
   `v0.6.3-cellr.N`.
 - Rebasing onto a newer upstream release means resetting the base part
-  (`0.6.4-cellr.1`) and replaying the patches.
+  (e.g. `0.6.4-cellr.1`) and replaying the patches.
 - Patches are developed on `fix/<issue>-<slug>` branches and merged into `main`.
 
 ## Patches
 
-| Version | Patch | Fixes |
-| --- | --- | --- |
-| 0.6.3-cellr.1 | `LocalStore` (`crates/celld/local_store.rs`, the `celld dev` object store) keeps a small pool of configured SQLite connections for its lifetime instead of opening and closing one per operation: no per-operation WAL checkpoint, WAL delete, or directory fsync. Durability is unchanged (`synchronous=FULL`, WAL, 30 s busy timeout on every connection). A connection that hits a fatal SQLite error (I/O error, corrupt, not-a-database, read-only, disk full, out of memory, cannot open) is dropped along with the idle ones and reopened on the next operation. | denoland/celld#330 |
+| Version | Patch | Tests | Source |
+| --- | --- | --- | --- |
+| 0.6.3-cellr.1 | `LocalStore` (`crates/celld/local_store.rs`, the `celld dev` object store) keeps a small pool of configured SQLite connections for its lifetime instead of opening and closing one per operation: no per-operation WAL checkpoint, WAL delete, or directory fsync. Durability is unchanged (`synchronous=FULL`, WAL, 30 s busy timeout on every connection). A connection that hits a fatal SQLite error (I/O error, corrupt, not-a-database, read-only, disk full, out of memory, cannot open) is dropped along with the idle ones and reopened on the next operation. Fixes denoland/celld#330. | `cargo test -p celld --lib local_store` | Own implementation |
+| 0.6.3-cellr.2 | `objects_listing`, a covering index over `(key, etag, modified_ms, attributes, length(body))`, created at open; `LocalStore::metadata(prefix)` bounds its scan to the key prefix instead of reading every row. A LIST no longer reads the bodies' overflow pages, so the ownership sample and the orphan-alarm scan stop re-reading the whole store. The index is an ordinary SQLite index: celld 0.6.3 opens and writes a store that has it (round trip verified). Fixes denoland/celld#328. | `cargo test -p celld --lib local_store` | Adapted from Cello (github.com/ryuzcorp/cello) commit 4695c31, Copyright Ryuz Corp, Apache-2.0 |
+| 0.6.3-cellr.2 | `CELLD_FETCH_TIMEOUT_S` bounds the connect, a streamed request body and the wait for the response head, not the response body; a body that sends nothing for 60 s (the existing HTTP stream idle constant) still ends. Same variable, same default; no new env var. Before, a live stream (a feed, a proxied download) was cut at the budget. | unit tests; `tests/cellr/e2e/fetch-timeout.test.mjs` | Adapted from Cello (github.com/ryuzcorp/cello) commit d0e4168, Copyright Ryuz Corp, Apache-2.0 |
+| 0.6.3-cellr.2 | A handler that exhausts the V8 heap is terminated from the near-heap-limit callback ("Worker exceeded memory limit", 500) instead of running on with a slowly extended limit until the 300 s handler budget (celld 0.6.3 exited with SIGTRAP or hung for minutes); the isolate serves again once its heap drains. | `tests/cellr/e2e/heap.test.mjs` | Own implementation |
+| 0.6.3-cellr.2 | A streamed Worker response keeps a valid single-integer `Content-Length` (explicit, or implied by a `FixedLengthStream` body, or passed through from `fetch()`), so it goes out sized instead of chunked and can be range-requested. Invalid values are dropped (chunked); 1xx, 204 and 304 never carry one. | wire tests in `main.rs`; `tests/cellr/e2e/streamed-length.test.mjs` | Own implementation |
+| 0.6.3-cellr.2 | `main.rs` `response()` labels JSON object/array bodies `application/json` and everything else `text/plain; charset=utf-8` (it labelled every body JSON, so JSON clients failed to parse plain-text errors). | unit tests in `main.rs` | Own implementation |
 
 ## Building
 
@@ -43,33 +59,37 @@ Requirements (from `Cargo.toml`, `Dockerfile` and the dependency tree):
 - A C toolchain (gcc): rusqlite builds a bundled SQLite, and `v8` links C++.
 - Network access on the first build: the `v8` crate (152.1) downloads a prebuilt
   static `librusty_v8` archive from GitHub releases; no V8 build from source.
-- protobuf (`protoc`), cmake, pkg-config, perl, python3 are available in the
-  build shell; see the result of the build below for which are really needed.
 
 ```sh
 # on a NixOS builder
-nix shell nixpkgs#rustc nixpkgs#cargo nixpkgs#gcc nixpkgs#protobuf \
-  nixpkgs#cmake nixpkgs#pkg-config nixpkgs#perl nixpkgs#python3 \
+nix shell nixpkgs#rustc nixpkgs#cargo nixpkgs#gcc nixpkgs#gnumake \
+  nixpkgs#protobuf nixpkgs#cmake nixpkgs#pkg-config nixpkgs#perl \
+  nixpkgs#python3 nixpkgs#llvmPackages.libclang \
   --command cargo build --release --locked -p celld
+# (set LIBCLANG_PATH to the libclang lib directory for bindgen)
 # -> target/release/celld   (profile: fat LTO, opt-level "s", stripped)
 ```
 
-`cargo test -p celld local_store` runs the object-store tests. (Upstream's own
-`celld_internal_tests` suites are not in the public repository.)
+`cargo test -p celld` runs the unit tests (object store, response labelling,
+streamed framing); upstream's own `celld_internal_tests` suites are not in the
+public repository. `tests/cellr/e2e/` holds black-box tests that boot `celld dev`
+on a fixture (fetch timeout, streamed Content-Length, heap exhaustion):
+`CELLD=/path/to/celld nix shell nixpkgs#nodejs nixpkgs#esbuild --command node --test tests/cellr/e2e/`.
 
-### Recipe and timings (16 threads, 12 GB, NixOS, x86_64)
+### Reference build
 
-- nixpkgs rustc/cargo 1.97.1, gcc 15.3, glibc 2.42. Needed in the shell beyond
-  rustc/cargo/gcc: **gnumake** (tikv-jemalloc-sys runs `make`) and
-  **libclang** (`LIBCLANG_PATH`, for bindgen). protoc was not needed.
-- Cold release build (empty target dir, crates already downloaded): **4 min 33 s**
-  (`cargo build --release --locked -p celld`); the binary is 66 MB, stripped.
-- Test build (`cargo test -p celld --lib local_store`): 3 min 40 s cold, 40 s warm.
-- `celld --version` prints `celld 0.6.3-cellr.1`; `celld dev --help` works.
+- A 16-thread, 12 GB, x86_64 NixOS machine: nixpkgs rustc/cargo 1.97.1, gcc 15.3,
+  glibc 2.42. Needed in the shell beyond rustc/cargo/gcc: **gnumake**
+  (tikv-jemalloc-sys runs `make`) and **libclang** (`LIBCLANG_PATH`, for
+  bindgen). protoc was not needed.
+- Cold release build (empty target dir, crates already downloaded): about
+  4.5 minutes; the binary is about 66 MB, stripped.
 
 ### Release binary
 
-The release asset is the build above with `patchelf --set-interpreter
-/lib64/ld-linux-x86-64.so.2 --remove-rpath`, so it does not point into one
-machine's `/nix/store` and runs wherever the stock celld does (any glibc >= 2.39 system). It needs glibc 2.39 (symbol versions up to
-GLIBC_2.39) and libgcc_s. Install it as `celld` on the PATH, or set `CELLD`.
+The release asset `celld-x86_64-linux` is the build above with
+`patchelf --set-interpreter /lib64/ld-linux-x86-64.so.2 --remove-rpath`, so it
+does not point into one machine's `/nix/store` and runs wherever the stock celld
+does (any glibc >= 2.39 system, or NixOS with nix-ld). It needs glibc 2.39
+(symbol versions up to GLIBC_2.39) and libgcc_s. Install it as `celld` on the
+PATH. `SHA256SUMS` accompanies each release.

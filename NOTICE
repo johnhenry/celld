@@ -26,3 +26,11 @@ The exact versions are recorded in Cargo.lock.
 All other dependencies are under permissive licenses (Apache-2.0, MIT,
 BSD-3-Clause, ISC, Unicode-3.0, Zlib, BSL-1.0, CC0-1.0,
 CDLA-Permissive-2.0); Cargo.lock lists them.
+
+Portions from Cello (github.com/ryuzcorp/cello), Copyright Ryuz Corp,
+Apache-2.0: the covering listing index and prefix-bounded LIST in
+crates/celld/local_store.rs (Cello commit 4695c31) and the head-only fetch
+timeout with an idle-bounded response body in crates/celld/http_streams.rs and
+crates/celld/js.rs (Cello commit d0e4168). The files carry Cello's
+"Modified by Ryuz Corp" provenance in their headers. The johnhenry/celld fork's own
+modifications are listed in FORK.md.
