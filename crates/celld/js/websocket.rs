@@ -1,4 +1,5 @@
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
+// Modified by John Henry (johnhenry/celld fork): the sockets of loaded Workers cross the loader fetch (denoland/celld#305).
 
 //! WebSockets inside the isolate: the registry, the ops JS calls, and the
 //! frames waiting to leave.
@@ -38,7 +39,11 @@ pub(super) fn transfer_worker_websocket_handoff(id: u64) -> Option<WorkerWebSock
         .lock()
         .unwrap()
         .retain(|opened| *opened != id);
-    Some(WorkerWebSocket { id, inbound })
+    Some(WorkerWebSocket {
+        id,
+        inbound,
+        keepalive: None,
+    })
 }
 
 /// Close every isolate-polled socket a finished request opened.

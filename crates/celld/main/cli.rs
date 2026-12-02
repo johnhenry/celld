@@ -268,7 +268,7 @@ pub(crate) fn print_help() -> anyhow::Result<()> {
 USAGE:
   celld --bucket [s3://|gs://|az://]NAME[/PREFIX] [OPTIONS]
   celld deploy [PROJECT] --bucket [s3://|gs://|az://]NAME[/PREFIX] [OPTIONS]
-  celld dev [PROJECT] [--host IP] [--port PORT] [--logs]
+  celld dev [PROJECT] [--host IP] [--port PORT] [--logs] [--state DIR]
   celld cell list [CLASS] --bucket [s3://|gs://|az://]NAME[/PREFIX] [OPTIONS]
   celld cell gc --dry-run [CLASS] --bucket [s3://|gs://|az://]NAME[/PREFIX] [OPTIONS]
   celld d1 migrations apply DATABASE [PROJECT] --bucket [s3://|gs://|az://]NAME[/PREFIX]

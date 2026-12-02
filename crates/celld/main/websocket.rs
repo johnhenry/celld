@@ -1,4 +1,5 @@
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
+// Modified by John Henry (johnhenry/celld fork): the sockets of loaded Workers cross the loader fetch (denoland/celld#305).
 
 //! WebSockets on the ingress: accepting them, proxying them to the owner,
 //! and the tasks that pump each one.
@@ -552,6 +553,81 @@ async fn local_websocket_pipe(
     Ok(())
 }
 
+/// Join a caller's client socket to the socket of a loaded (Worker Loader)
+/// Worker (denoland/celld#305). The loaded socket's `inbound()` queue carries
+/// the caller's frames to the loaded isolate, and the frames the loaded Worker
+/// sends come back through its registered output, so the host carries both
+/// directions, as for a Durable Object target. The stashed socket also holds
+/// the loaded Worker resident: it is released, with both registrations, when
+/// either side closes or the caller's request retires.
+async fn loaded_websocket_pipe(
+    id: u64,
+    worker: celld::ws_registry::WorkerWebSocket,
+    pull: Option<celld::js::WsPullSender>,
+    reply: tokio::sync::oneshot::Sender<anyhow::Result<celld::js::OutboundWsOpen>>,
+) -> anyhow::Result<()> {
+    let Some(pull) = pull else {
+        let _ = reply.send(Err(anyhow::anyhow!(
+            "a bound WebSocket target needs an isolate queue"
+        )));
+        return Ok(());
+    };
+    let loaded_id = worker.id();
+    let inbound = worker.inbound();
+    let (caller_tx, mut from_caller) = mpsc::unbounded_channel();
+    let (loaded_tx, mut from_loaded) = mpsc::unbounded_channel();
+    celld::js::ws_register(id, caller_tx);
+    celld::js::ws_register(loaded_id, loaded_tx);
+    let _ = reply.send(Ok(celld::js::OutboundWsOpen {
+        protocol: None,
+        declined: None,
+    }));
+    loop {
+        celld::asyncrt::select! {
+            frame = from_caller.recv() => match frame {
+                Some(celld::js::WsOut::Text(text)) => {
+                    if inbound.send(celld::js::WsPull::Text(text)).await.is_err() { break; }
+                }
+                Some(celld::js::WsOut::Binary(bytes)) => {
+                    if inbound.send(celld::js::WsPull::Binary(bytes)).await.is_err() { break; }
+                }
+                Some(celld::js::WsOut::Close(code, reason)) => {
+                    let _ = inbound.send_close(code, reason, true);
+                    break;
+                }
+                // The caller's request retired and took its socket with it.
+                None => {
+                    let _ = inbound.send_close(1001, "caller went away".into(), false);
+                    break;
+                }
+            },
+            frame = from_loaded.recv() => match frame {
+                Some(celld::js::WsOut::Text(text)) => {
+                    if pull.send(celld::js::WsPull::Text(text)).await.is_err() { break; }
+                }
+                Some(celld::js::WsOut::Binary(bytes)) => {
+                    if pull.send(celld::js::WsPull::Binary(bytes)).await.is_err() { break; }
+                }
+                Some(celld::js::WsOut::Close(code, reason)) => {
+                    let _ = pull.send_close(code, reason, true);
+                    break;
+                }
+                None => {
+                    let _ = pull.send_close(1006, String::new(), false);
+                    break;
+                }
+            },
+        }
+    }
+    celld::js::ws_unregister(loaded_id);
+    celld::js::ws_unregister(id);
+    celld::js::ws_pull_unregister(id);
+    // `worker` drops here: its queue, its registration and the loaded
+    // Worker's residency go with it.
+    drop(worker);
+    Ok(())
+}
+
 pub(crate) async fn outbound_websocket_task(
     app: AppHandle,
     request: celld::js::OutboundWsReq,
@@ -571,6 +647,12 @@ pub(crate) async fn outbound_websocket_task(
         reply,
     } = request;
     if let Some(target) = target {
+        if target.tunnel.is_none() && target.scope.is_empty() {
+            // A loaded Worker's own socket, parked for this claim.
+            if let Some(worker) = celld::ws_registry::take_loaded_websocket(target.id) {
+                return loaded_websocket_pipe(id, worker, pull, reply).await;
+            }
+        }
         return local_websocket_pipe(app, id, target, pull, reply).await;
     }
     let sink = match pull {

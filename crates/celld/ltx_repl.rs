@@ -1,4 +1,6 @@
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
+// Modified by John Henry (johnhenry/celld fork): the dev store (`celld dev`) deletes the live epoch's L0 objects once a fold has merged them into L1 (denoland/celld#303).
+// Portions adapted from Cello (github.com/ryuzcorp/cello) commit a10eebd, Copyright Ryuz Corp, Apache-2.0.
 
 //! In-process replication backend built on `celld-ltx`.
 //!
@@ -717,6 +719,11 @@ struct CellCompaction {
     local_path: PathBuf,
     host: LtxHost,
     queue: mpsc::UnboundedSender<CompactionWork>,
+    /// The per-cell store client without the bundle overlay, for the
+    /// live-epoch L0 trim: the overlay's listing also covers bundle-resident
+    /// frames, which have no object of their own to delete.
+    store_client: SharedObjectStoreClient,
+    live_l0_trim: bool,
     /// The epoch's first txid: 1, or the cut a paged epoch continues from.
     base_txid: u64,
     min_txids: u64,
@@ -1266,6 +1273,9 @@ pub struct LtxRepl {
     compaction_queue: Option<mpsc::UnboundedSender<CompactionWork>>,
     compaction_min_txids: u64,
     compaction_min_bytes: u64,
+    /// Whether a successful fold deletes the live epoch's L0 objects that it
+    /// has merged into L1. Fixed at construction from the storage backend.
+    live_l0_trim: bool,
     /// Restore a taken-over cell by paging its pages in on demand (a fault-in
     /// SQLite VFS) instead of downloading the whole chain, and continue its
     /// chain from the cut. On unless `CELLD_LTX_PAGED=0`.
@@ -1504,7 +1514,7 @@ impl LtxRepl {
             DEFAULT_DURABILITY_TIMEOUT_SECS,
         )?
         .saturating_mul(1_000);
-        Ok(Self::assemble(
+        let mut repl = Self::assemble(
             watch,
             store,
             timestamp_metadata_key,
@@ -1519,7 +1529,9 @@ impl LtxRepl {
             None,
             durability_timeout_ms,
             LtxConfig::from_env(),
-        ))
+        );
+        repl.live_l0_trim = live_l0_trim_for_backend(backend);
+        Ok(repl)
     }
 
     /// The one constructor body for every field and every background loop.
@@ -1605,6 +1617,7 @@ impl LtxRepl {
             compaction_queue,
             compaction_min_txids: compaction.map_or(0, |config| config.min_txids),
             compaction_min_bytes: compaction.map_or(u64::MAX, |config| config.min_bytes),
+            live_l0_trim: false,
             paged_restore: AtomicBool::new(config.paged_restore),
             paged_fleet: AtomicBool::new(false),
             paged_min_bytes: AtomicU64::new(config.paged_min_bytes),
@@ -2723,6 +2736,8 @@ impl LtxRepl {
                     local_path: Db::meta_path_for_path(&dst),
                     host: self.ltx_host.clone(),
                     queue: queue.clone(),
+                    store_client: client.clone(),
+                    live_l0_trim: self.live_l0_trim,
                     base_txid: continuation.map_or(1, |(txid, _)| txid.0),
                     min_txids: self.compaction_min_txids,
                     min_bytes: self.compaction_min_bytes,
@@ -4465,6 +4480,12 @@ async fn compact_cell(
             CompactionOutcome::Cancelled
         }
     };
+    // Live-epoch L0 retention (dev store only): the fold just wrote an L1 that
+    // covers these L0 objects, so they are redundant. Best-effort: a leftover
+    // L0 restores fine, and the next fold retries.
+    if outcome == CompactionOutcome::Advanced && compaction.live_l0_trim {
+        trim_compacted_live_l0(compaction).await;
+    }
     let failure_pause = if outcome == CompactionOutcome::Failed {
         let failures = compaction.failures.fetch_add(1, Ordering::SeqCst);
         let pause = Duration::from_secs((30u64 << failures.min(4)).min(300));
@@ -4526,6 +4547,90 @@ async fn compact_cell(
         });
     }
     outcome
+}
+
+/// Whether a successful fold may delete the live epoch's L0 objects that it
+/// merged into L1 (denoland/celld#303). Dev only: the SQLite store's PUTs are
+/// listable at once, so an L1 the fold just wrote is provably visible to any
+/// later restore. Bucket stores keep their L0 objects, as before; their
+/// PUT-to-LIST visibility is a per-store property that this trim must not
+/// assume. A new backend takes the closed default until it opts in.
+fn live_l0_trim_for_backend(backend: crate::bucket::StorageBackend) -> bool {
+    matches!(backend, crate::bucket::StorageBackend::Local)
+}
+
+/// The L0 objects of a live epoch that L1 already covers.
+///
+/// `l1` must hold the epoch's L1 listing. Coverage is the contiguous L1 chain
+/// that starts at `base_txid`; an L0 is redundant when it lies inside that
+/// chain. The restore planner takes the newest coverage from any level and
+/// only extends past it, so a covered L0 is in no restore plan. A paged
+/// epoch's first object (the marker at `base_txid > 1`) stays: it is the
+/// continuation's anchor, not a transaction.
+fn live_l0_trim_candidates(
+    l0: &[celld_ltx::FileInfo],
+    l1: &[celld_ltx::FileInfo],
+    base_txid: u64,
+) -> Vec<celld_ltx::FileInfo> {
+    let mut chain: Vec<&celld_ltx::FileInfo> = l1.iter().collect();
+    chain.sort_unstable_by_key(|file| (file.min_txid.0, file.max_txid.0));
+    let mut covered = 0_u64;
+    for file in chain {
+        let expected = if covered == 0 { base_txid } else { covered + 1 };
+        if file.min_txid.0 > expected {
+            break;
+        }
+        covered = covered.max(file.max_txid.0);
+    }
+    l0.iter()
+        .filter(|file| file.level == 0)
+        .filter(|file| file.min_txid.0 >= base_txid && file.max_txid.0 <= covered)
+        .filter(|file| {
+            !(base_txid > 1 && file.min_txid.0 == base_txid && file.max_txid.0 == base_txid)
+        })
+        .cloned()
+        .collect()
+}
+
+/// Delete the live epoch's L0 objects that a successful fold merged into L1
+/// (dev store only). Runs under the fold's run lock, so no other fold
+/// interleaves. Every failure is logged and left for the next fold.
+async fn trim_compacted_live_l0(compaction: &CellCompaction) {
+    let client = &compaction.store_client;
+    let (l1, l0) = match (
+        client.ltx_files(1, TXID(0)).await,
+        client.ltx_files(0, TXID(0)).await,
+    ) {
+        (Ok(l1), Ok(l0)) => (l1, l0),
+        (Err(error), _) | (_, Err(error)) => {
+            warn!(
+                cell = %compaction.cell,
+                epoch = compaction.epoch,
+                %error,
+                "live-epoch L0 trim could not list the epoch"
+            );
+            return;
+        }
+    };
+    let candidates = live_l0_trim_candidates(&l0, &l1, compaction.base_txid);
+    if candidates.is_empty() {
+        return;
+    }
+    match client.delete_ltx_files(&candidates).await {
+        Ok(()) => info!(
+            event = "ltx_l0_live_trim",
+            cell = %compaction.cell,
+            epoch = compaction.epoch,
+            deleted = candidates.len(),
+            "deleted compacted live-epoch L0 objects"
+        ),
+        Err(error) => warn!(
+            cell = %compaction.cell,
+            epoch = compaction.epoch,
+            %error,
+            "live-epoch L0 trim left objects for the next fold"
+        ),
+    }
 }
 
 fn compaction_config_from_env() -> anyhow::Result<Option<CompactionConfig>> {
@@ -5550,6 +5655,94 @@ fn close_replica_staged(handle: &CellHandle) -> (Option<u64>, anyhow::Result<()>
 impl Drop for LtxRepl {
     fn drop(&mut self) {
         self.shutdown_local_fallback();
+    }
+}
+
+#[cfg(test)]
+mod live_l0_trim_tests {
+    use super::*;
+
+    fn file(level: i32, min: u64, max: u64) -> celld_ltx::FileInfo {
+        celld_ltx::FileInfo {
+            level,
+            min_txid: TXID(min),
+            max_txid: TXID(max),
+            ..Default::default()
+        }
+    }
+
+    fn spans(files: &[celld_ltx::FileInfo]) -> Vec<(u64, u64)> {
+        files.iter().map(|f| (f.min_txid.0, f.max_txid.0)).collect()
+    }
+
+    #[test]
+    fn only_the_dev_store_trims() {
+        assert!(live_l0_trim_for_backend(
+            crate::bucket::StorageBackend::Local
+        ));
+        assert!(!live_l0_trim_for_backend(crate::bucket::StorageBackend::S3));
+        assert!(!live_l0_trim_for_backend(
+            crate::bucket::StorageBackend::Gcs
+        ));
+        assert!(!live_l0_trim_for_backend(
+            crate::bucket::StorageBackend::Azure
+        ));
+    }
+
+    #[test]
+    fn l0_covered_by_the_l1_chain_is_a_candidate_and_the_tail_is_kept() {
+        let l0: Vec<_> = (1..=7).map(|t| file(0, t, t)).collect();
+        let l1 = vec![file(1, 1, 3), file(1, 4, 5)];
+        let doomed = live_l0_trim_candidates(&l0, &l1, 1);
+        assert_eq!(spans(&doomed), vec![(1, 1), (2, 2), (3, 3), (4, 4), (5, 5)]);
+    }
+
+    #[test]
+    fn nothing_is_trimmed_without_l1_coverage() {
+        let l0: Vec<_> = (1..=4).map(|t| file(0, t, t)).collect();
+        assert!(live_l0_trim_candidates(&l0, &[], 1).is_empty());
+    }
+
+    #[test]
+    fn a_gap_in_the_l1_chain_stops_coverage() {
+        let l0: Vec<_> = (1..=9).map(|t| file(0, t, t)).collect();
+        // L1 holds 1-3 and 6-8; 4-5 is a hole, so only 1-3 is covered.
+        let l1 = vec![file(1, 6, 8), file(1, 1, 3)];
+        let doomed = live_l0_trim_candidates(&l0, &l1, 1);
+        assert_eq!(spans(&doomed), vec![(1, 1), (2, 2), (3, 3)]);
+    }
+
+    #[test]
+    fn an_l0_that_straddles_the_covered_edge_stays() {
+        let l0 = vec![file(0, 1, 2), file(0, 3, 6)];
+        let l1 = vec![file(1, 1, 4)];
+        assert_eq!(spans(&live_l0_trim_candidates(&l0, &l1, 1)), vec![(1, 2)]);
+    }
+
+    #[test]
+    fn a_paged_epochs_marker_and_anything_below_its_base_stay() {
+        // A paged epoch continues from txid 10: the marker L0 (10-10) is the
+        // anchor, and an L0 below the base belongs to nobody's chain here.
+        let l0 = vec![
+            file(0, 9, 9),
+            file(0, 10, 10),
+            file(0, 11, 11),
+            file(0, 12, 12),
+        ];
+        let l1 = vec![file(1, 10, 12)];
+        assert_eq!(
+            spans(&live_l0_trim_candidates(&l0, &l1, 10)),
+            vec![(11, 11), (12, 12)]
+        );
+    }
+
+    #[test]
+    fn other_levels_are_never_candidates() {
+        let l0 = vec![file(0, 1, 1), file(1, 1, 1), file(9, 1, 1)];
+        let l1 = vec![file(1, 1, 1)];
+        let doomed = live_l0_trim_candidates(&l0, &l1, 1);
+        assert_eq!(doomed.len(), 1);
+        assert_eq!(doomed[0].level, 0);
     }
 }
 

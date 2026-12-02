@@ -1,4 +1,5 @@
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
+// Modified by John Henry (johnhenry/celld fork): the sockets of loaded Workers cross the loader fetch (denoland/celld#305).
 // Modified by John Henry (johnhenry/celld fork), 2026: the outbound fetch budget bounds the response head, not the body
 // (fork patch: head-only fetch timeout; adapted from Cello d0e4168, Copyright Ryuz Corp, Apache-2.0); a handler that exhausts the
 // heap is terminated (fork patch: heap-exhaustion termination). See FORK.md.
@@ -7858,6 +7859,9 @@ fn op_loader_fetch(
         // trail that proof, as a service-binding call already does.
         await_egress_gate(gate).await?;
         let state = loaded.ok_or_else(|| "worker loader: unknown worker".to_string())?;
+        // A 101 answer's socket keeps the loaded Worker resident (below), even
+        // after the caller drops the loader's own reference.
+        let keep_resident = state.clone();
         let slot = loaded_worker_slot(state).await?;
         let (reply, receive) = tokio::sync::oneshot::channel();
         let job = crate::WorkerJob::Fetch {
@@ -7900,7 +7904,21 @@ fn op_loader_fetch(
         // context. That context owns an unread body tail through its
         // waitUntil work.
         body_guard.disarm();
-        encode_http_response(response, false, &stream_service)
+        let mut response = response;
+        // A loaded Worker's own 101: its socket lives in the loaded isolate, so
+        // the caller gets a join target for it (denoland/celld#305). The socket
+        // is parked for the caller's claim and holds the loaded Worker
+        // resident until it is released. A Durable Object's 101 that the loaded
+        // Worker forwards is already a target and passes through.
+        match response.websocket.take() {
+            Some(HttpResponseWebSocket::Worker(worker)) => {
+                let guard = crate::ws_registry::LoadedSocketGuard::new(Box::new(keep_resident));
+                let target = crate::ws_registry::stash_loaded_websocket(worker, guard);
+                response.websocket = Some(HttpResponseWebSocket::Cell(target));
+            }
+            other => response.websocket = other,
+        }
+        encode_http_response(response, true, &stream_service)
     });
     let response = promise_for(scope, async_id);
     if let Some(request_id) = cancel_id {
@@ -12700,7 +12718,7 @@ fn read_response(scope: &mut v8::PinScope, ret: v8::Local<v8::Value>) -> Result<
         .get(scope, wk.into())
         .map(|v| v.to_rust_string_lossy(scope))
         .unwrap_or_else(|| "null".into());
-    let ws = serde_json::from_str(&ws_json).ok();
+    let ws: Option<WsTarget> = serde_json::from_str(&ws_json).ok();
     let worker_id = out
         .get(scope, worker_wk.into())
         .and_then(|value| value.integer_value(scope))
@@ -12718,7 +12736,17 @@ fn read_response(scope: &mut v8::PinScope, ret: v8::Local<v8::Value>) -> Result<
         tracing::info!(%ws_json, has_target = ws.is_some(), "JS WebSocket response");
     }
     let websocket = match (ws, worker_ws) {
-        (Some(target), None) => Some(HttpResponseWebSocket::Cell(target)),
+        // A loaded Worker's 101 handed straight back out by its caller: the
+        // target names the loaded socket, which is parked in the stash. The
+        // top-level upgrade then owns that socket directly, as for a Worker
+        // that made it itself. An empty scope never names a cell.
+        (Some(target), None) => match (target.tunnel, target.scope.is_empty()) {
+            (None, true) => Some(match crate::ws_registry::take_loaded_websocket(target.id) {
+                Some(worker) => HttpResponseWebSocket::Worker(worker),
+                None => HttpResponseWebSocket::Cell(target),
+            }),
+            _ => Some(HttpResponseWebSocket::Cell(target)),
+        },
         (None, Some(worker)) => Some(HttpResponseWebSocket::Worker(worker)),
         (None, None) => None,
         (Some(_), Some(_)) => return Err(anyhow!("Worker response has two WebSocket targets")),
