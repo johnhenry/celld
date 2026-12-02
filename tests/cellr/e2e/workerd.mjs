@@ -23,6 +23,7 @@ const config :Workerd.Config = (
   services = [(name = "main", worker = (
     modules = [(name = "${wrangler.main}", esModule = embed "${wrangler.main}")],
     compatibilityDate = "${wrangler.compatibility_date}",
+    compatibilityFlags = ${JSON.stringify(wrangler.compatibility_flags ?? [])},
   ))],
   sockets = [(name = "http", address = "127.0.0.1:${port}", http = (), service = "main")],
 );

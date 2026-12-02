@@ -33,7 +33,9 @@ crates/celld/local_store.rs (Cello commit 4695c31) and the head-only fetch
 timeout with an idle-bounded response body in crates/celld/http_streams.rs and
 crates/celld/js.rs (Cello commit d0e4168); the Web Crypto key checks and
 CryptoKey internal slots in crates/celld/js/crypto.js, with the RSA-PSS salt
-length in crates/celld/js/crypto.rs (Cello commits a77ec43 and 703b088), and
+length in crates/celld/js/crypto.rs and the internal key factory and
+non-extractable export refusal in crates/celld/js/node_crypto.js (Cello commits
+a77ec43, 703b088 and 90a436e), and
 the tests adapted from Cello's crypto conformance test and workerd-diff crypto
 corpus in tests/cellr/e2e/cello-crypto.test.mjs and
 tests/cellr/e2e/fixtures/cello-crypto/. The files carry Cello's provenance in

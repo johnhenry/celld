@@ -1,4 +1,5 @@
-// Modified by John Henry (johnhenry/celld fork), 2026: keys are built and read through crypto.js's internal key factory (fork patch: Web Crypto key checks). See FORK.md.
+// Modified by John Henry (johnhenry/celld fork), 2026: keys are built and read through crypto.js's internal key factory and KeyObject.export() refuses a non-extractable key (fork patch: Web Crypto key checks). See FORK.md.
+// Portions adapted from Cello (github.com/ryuzcorp/cello) commits 703b088 and 90a436e, Copyright Ryuz Corp, Apache-2.0.
 // node:crypto for celld -- a port of Workerd's implementation at commit
 // 191a27f941300dd8956f2afeb66c10a651108c0b. Copyright (c) 2017-2022
 // Cloudflare, Inc. (Apache-2.0), itself adapted from Node.js (Joyent and
@@ -565,6 +566,11 @@
     export(options = {}) {
       validateObject(options, "options");
       validateExportOptions(options, this.type);
+      // workerd refuses to export a non-extractable key through node:crypto
+      // too (Node itself allows it, with the DEP0204 warning).
+      if (!this[kHandle].extractable) {
+        throw new TypeError("Unable to export non-extractable key");
+      }
       const bytes = keyMaterial(this[kHandle]);
       if (options.format === "jwk" && this.type === "secret") {
         return {
