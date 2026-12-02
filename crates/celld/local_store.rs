@@ -436,20 +436,20 @@ impl ObjectStore for LocalStore {
         let result = self
             .metadata(prefix.as_ref().map_or("", |prefix| prefix.as_ref()))
             .and_then(|objects| {
-            objects
-                .into_iter()
-                .map(|object| object_meta(&object))
-                .filter(|meta| {
-                    meta.as_ref().map_or(true, |meta| {
-                        prefix.as_ref().is_none_or(|prefix| {
-                            meta.location
-                                .prefix_match(prefix)
-                                .is_some_and(|mut remainder| remainder.next().is_some())
+                objects
+                    .into_iter()
+                    .map(|object| object_meta(&object))
+                    .filter(|meta| {
+                        meta.as_ref().map_or(true, |meta| {
+                            prefix.as_ref().is_none_or(|prefix| {
+                                meta.location
+                                    .prefix_match(prefix)
+                                    .is_some_and(|mut remainder| remainder.next().is_some())
+                            })
                         })
                     })
-                })
-                .collect::<object_store::Result<Vec<_>>>()
-        });
+                    .collect::<object_store::Result<Vec<_>>>()
+            });
         match result {
             Ok(objects) => stream::iter(objects.into_iter().map(Ok)).boxed(),
             Err(error) => stream::once(async move { Err(error) }).boxed(),
@@ -948,7 +948,11 @@ mod tests {
 
     fn put_sized(store: &LocalStore, key: &str, len: usize) {
         store
-            .put_sync(key.to_string(), Bytes::from(vec![b'x'; len]), PutOptions::default())
+            .put_sync(
+                key.to_string(),
+                Bytes::from(vec![b'x'; len]),
+                PutOptions::default(),
+            )
             .unwrap();
     }
 
@@ -986,9 +990,15 @@ mod tests {
                 .await
                 .unwrap()
         });
-        let keys: Vec<String> = listed.iter().map(|meta| meta.location.to_string()).collect();
+        let keys: Vec<String> = listed
+            .iter()
+            .map(|meta| meta.location.to_string())
+            .collect();
         assert_eq!(keys, ["a/1", "a/2"]);
-        assert_eq!(listed.iter().map(|meta| meta.size).collect::<Vec<_>>(), [100_000, 200_000]);
+        assert_eq!(
+            listed.iter().map(|meta| meta.size).collect::<Vec<_>>(),
+            [100_000, 200_000]
+        );
         let everything = block_on(async {
             use futures_util::TryStreamExt as _;
             store.list(None).try_collect::<Vec<_>>().await.unwrap()
@@ -1010,8 +1020,18 @@ mod tests {
             },
         ))
         .unwrap();
-        let prefixes: Vec<String> = page.result.common_prefixes.iter().map(|p| p.to_string()).collect();
-        let objects: Vec<String> = page.result.objects.iter().map(|o| o.location.to_string()).collect();
+        let prefixes: Vec<String> = page
+            .result
+            .common_prefixes
+            .iter()
+            .map(|p| p.to_string())
+            .collect();
+        let objects: Vec<String> = page
+            .result
+            .objects
+            .iter()
+            .map(|o| o.location.to_string())
+            .collect();
         assert_eq!(prefixes, ["p/a", "p/c"]);
         assert_eq!(objects, ["p/b"]);
     }
@@ -1056,7 +1076,8 @@ mod tests {
         }
         let plan = plan_of(&store, true, params!["a/", b"a0".as_slice()]);
         assert!(
-            plan.iter().any(|step| step.contains("SEARCH") && step.contains("objects_listing")),
+            plan.iter()
+                .any(|step| step.contains("SEARCH") && step.contains("objects_listing")),
             "the listing must seek the covering index: {plan:?}"
         );
         assert!(

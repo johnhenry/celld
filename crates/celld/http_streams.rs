@@ -22,8 +22,8 @@ use std::sync::atomic::AtomicU8;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::sync::OnceLock;
-use std::time::Duration;
 use std::sync::Weak;
+use std::time::Duration;
 
 // Keep IDs process-global. A counter in each Domain could reuse an ID from a
 // closed Domain, so a stale caller could read an unrelated new stream.
@@ -1979,15 +1979,18 @@ fn idle_error() -> String {
 /// head-only fetch timeout); the registry's own idle deadline cannot do it, because a read parked
 /// on the socket leases the entry and the sweeper only expires unheld ones.
 fn idle_bounded_stream(stream: HttpChunkStream) -> HttpChunkStream {
-    Box::pin(futures_util::stream::unfold(Some(stream), |state| async move {
-        let mut inner = state?;
-        let idle = Duration::from_millis(HTTP_STREAM_IDLE_TIMEOUT_MS);
-        match crate::asyncrt::timeout(idle, inner.next()).await {
-            Ok(Some(item)) => Some((item, Some(inner))),
-            Ok(None) => None,
-            Err(_) => Some((Err(idle_error()), None)),
-        }
-    }))
+    Box::pin(futures_util::stream::unfold(
+        Some(stream),
+        |state| async move {
+            let mut inner = state?;
+            let idle = Duration::from_millis(HTTP_STREAM_IDLE_TIMEOUT_MS);
+            match crate::asyncrt::timeout(idle, inner.next()).await {
+                Ok(Some(item)) => Some((item, Some(inner))),
+                Ok(None) => None,
+                Err(_) => Some((Err(idle_error()), None)),
+            }
+        },
+    ))
 }
 
 /// Move a host response source into a directly-polled stream. No pump task is

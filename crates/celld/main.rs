@@ -391,8 +391,13 @@ fn runtime_response(
     let streamed = worker_response.stream.is_some();
     let mut builder = Response::builder().status(status);
     for (name, value) in worker_response.headers {
-        if !forwards_worker_header(&name, &value, preserve_representation_length, streamed, status)
-        {
+        if !forwards_worker_header(
+            &name,
+            &value,
+            preserve_representation_length,
+            streamed,
+            status,
+        ) {
             continue;
         }
         builder = builder.header(name, value);
@@ -5733,7 +5738,12 @@ mod response_label_tests {
     /// JSON client failed to parse "invalid abort scope".
     #[test]
     fn plain_text_errors_are_labelled_text_plain() {
-        for message in ["request body too large", "invalid abort scope", "stale route", "no cell runtime"] {
+        for message in [
+            "request body too large",
+            "invalid abort scope",
+            "stale route",
+            "no cell runtime",
+        ] {
             let reply = response(StatusCode::BAD_REQUEST, message);
             assert!(
                 content_type(&reply).starts_with("text/plain"),
@@ -5811,7 +5821,9 @@ mod streamed_length_tests {
         });
         let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
         client
-            .write_all(format!("{method} / HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n").as_bytes())
+            .write_all(
+                format!("{method} / HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n").as_bytes(),
+            )
             .await
             .unwrap();
         let mut raw = Vec::new();
@@ -5822,7 +5834,11 @@ mod streamed_length_tests {
 
     #[tokio::test]
     async fn a_streamed_body_with_a_content_length_goes_out_sized() {
-        let raw = wire("GET", streamed(&[("content-length", "10")], &["hello", "world"], 200)).await;
+        let raw = wire(
+            "GET",
+            streamed(&[("content-length", "10")], &["hello", "world"], 200),
+        )
+        .await;
         assert!(raw.contains("content-length: 10\r\n"), "{raw}");
         assert!(!raw.contains("transfer-encoding"), "{raw}");
         assert!(raw.ends_with("\r\n\r\nhelloworld"), "{raw}");
