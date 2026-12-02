@@ -1,6 +1,10 @@
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 // Modified by John Henry (johnhenry/celld fork), 2026: keep SQLite connections for the
-// life of the store instead of one per operation (denoland/celld#330). See FORK.md.
+// life of the store instead of one per operation (denoland/celld#330); covering listing
+// index with a prefix-bounded LIST (denoland/celld#328). See FORK.md.
+// Portions from Cello (github.com/ryuzcorp/cello, commit 4695c31, "dev: answer local LISTs
+// from a covering index over a prefix range"): Modified by ryuzcorp (ryuzcorp/celld),
+// Copyright Ryuz Corp, Apache-2.0.
 
 //! The persistent object store for `celld dev`.
 //!
@@ -109,6 +113,50 @@ struct StoredAttribute {
     value: String,
 }
 
+impl StoredObject {
+    /// One row of the listing query: the body is never read, only its
+    /// length, which the covering index answers without the row.
+    fn from_listing_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(StoredObject {
+            key: row.get(0)?,
+            body: row.get(1)?,
+            size: row.get(5)?,
+            etag: row.get(2)?,
+            modified_ms: row.get(3)?,
+            attributes: row.get(4)?,
+        })
+    }
+}
+
+/// The exclusive upper bound of a byte-prefix range: the prefix with its last
+/// byte incremented, so every string starting with the prefix sorts below it.
+/// `None` for an empty prefix: the range runs to the end of the table. Byte
+/// math, not UTF-8 math (UTF-8 never holds 0xFF, so the last byte always
+/// increments); the caller CASTs the bytes back to TEXT, so the bound need not
+/// be a valid string.
+fn prefix_upper(prefix: &str) -> Option<Vec<u8>> {
+    let mut bound = prefix.as_bytes().to_vec();
+    let last = bound.last_mut()?;
+    *last = last.wrapping_add(1);
+    Some(bound)
+}
+
+/// The listing statement `metadata()` prepares, shared with the plan test: the
+/// test EXPLAINs exactly this string, so a regression to the unprefixable full
+/// scan fails there. `bounded` selects the prefix-range form.
+fn listing_sql(bounded: bool) -> &'static str {
+    if bounded {
+        // The upper bound is bytes, not necessarily UTF-8, so it rides as a
+        // BLOB and is CAST back to TEXT: a BLOB bound would compare by storage
+        // class (every TEXT sorts before any BLOB) and filter nothing.
+        "SELECT key, CAST(X'' AS BLOB), etag, modified_ms, attributes, length(body)
+         FROM objects WHERE key >= ?1 AND key < CAST(?2 AS TEXT) ORDER BY key"
+    } else {
+        "SELECT key, CAST(X'' AS BLOB), etag, modified_ms, attributes, length(body)
+         FROM objects WHERE key >= ?1 ORDER BY key"
+    }
+}
+
 impl LocalStore {
     pub(crate) fn open(database: impl AsRef<FsPath>) -> object_store::Result<Self> {
         let database = database.as_ref().to_path_buf();
@@ -131,7 +179,14 @@ impl LocalStore {
                    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
                    next_etag INTEGER NOT NULL
                  );
-                 INSERT OR IGNORE INTO store_sequence(singleton, next_etag) VALUES (1, 1);",
+                 INSERT OR IGNORE INTO store_sequence(singleton, next_etag) VALUES (1, 1);
+                 -- The listing query selects exactly these columns, so the
+                 -- store answers a LIST from this index without touching a
+                 -- row's overflow pages (`etag` and the rest sit behind
+                 -- `body` in the row). It is an ordinary index: a store that
+                 -- has it still opens and works in celld 0.6.3.
+                 CREATE INDEX IF NOT EXISTS objects_listing
+                   ON objects(key, etag, modified_ms, attributes, length(body));",
             )?;
             Ok(())
         })?;
@@ -198,22 +253,21 @@ impl LocalStore {
         .ok_or_else(|| not_found(key))
     }
 
-    fn metadata(&self) -> object_store::Result<Vec<StoredObject>> {
+    /// The rows under one byte-prefix, in key order, without reading any body.
+    /// The range bounds the index scan to the prefix; each caller keeps its own
+    /// prefix check, so the SQL bound only ever narrows what that check would
+    /// keep anyway.
+    fn metadata(&self, prefix: &str) -> object_store::Result<Vec<StoredObject>> {
         self.with_connection(|connection| {
-            let mut statement = connection.prepare(
-                "SELECT key, CAST(X'' AS BLOB), etag, modified_ms, attributes, length(body)
-                 FROM objects ORDER BY key",
-            )?;
-            let rows = statement.query_map([], |row| {
-                Ok(StoredObject {
-                    key: row.get(0)?,
-                    body: row.get(1)?,
-                    size: row.get(5)?,
-                    etag: row.get(2)?,
-                    modified_ms: row.get(3)?,
-                    attributes: row.get(4)?,
-                })
-            })?;
+            let upper = prefix_upper(prefix);
+            let mut statement = connection.prepare(listing_sql(upper.is_some()))?;
+            let rows = match upper {
+                Some(upper) => statement.query_map(
+                    params![prefix, upper.as_slice()],
+                    StoredObject::from_listing_row,
+                ),
+                None => statement.query_map(params![prefix], StoredObject::from_listing_row),
+            }?;
             Ok(rows.collect::<Result<Vec<_>, _>>()?)
         })
     }
@@ -379,7 +433,9 @@ impl ObjectStore for LocalStore {
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
         let prefix = prefix.cloned();
-        let result = self.metadata().and_then(|objects| {
+        let result = self
+            .metadata(prefix.as_ref().map_or("", |prefix| prefix.as_ref()))
+            .and_then(|objects| {
             objects
                 .into_iter()
                 .map(|object| object_meta(&object))
@@ -404,7 +460,7 @@ impl ObjectStore for LocalStore {
         let prefix = prefix.cloned().unwrap_or_default();
         let mut common_prefixes = BTreeSet::new();
         let mut objects = Vec::new();
-        for object in self.metadata()? {
+        for object in self.metadata(prefix.as_ref())? {
             let location = stored_location(&object.key)?;
             let Some(mut remainder) = location.prefix_match(&prefix) else {
                 continue;
@@ -455,7 +511,7 @@ impl PaginatedListStore for LocalStore {
         let delimiter = options.delimiter.as_deref();
         let limit = options.max_keys.unwrap_or(usize::MAX);
         let mut entries: Vec<(String, Option<Path>, Option<ObjectMeta>)> = Vec::new();
-        for object in self.metadata()? {
+        for object in self.metadata(prefix)? {
             let Some(remainder) = object.key.strip_prefix(prefix) else {
                 continue;
             };
@@ -749,7 +805,7 @@ mod tests {
         etags.sort();
         etags.dedup();
         assert_eq!(etags.len(), 200);
-        assert_eq!(store.metadata().unwrap().len(), 200);
+        assert_eq!(store.metadata("").unwrap().len(), 200);
     }
 
     #[test]
@@ -775,7 +831,7 @@ mod tests {
             put(&store, &format!("k{index}"), "v");
             store.read(&format!("k{index}")).unwrap();
         }
-        store.metadata().unwrap();
+        store.metadata("").unwrap();
         assert_eq!(
             opened(&store),
             after_open,
@@ -880,7 +936,7 @@ mod tests {
             handle.join().unwrap();
         }
         assert!(store.idle.lock().unwrap().len() <= MAX_IDLE_CONNECTIONS);
-        assert_eq!(store.metadata().unwrap().len(), 160);
+        assert_eq!(store.metadata("").unwrap().len(), 160);
     }
 
     fn block_on<T>(future: impl std::future::Future<Output = T>) -> T {
@@ -958,5 +1014,59 @@ mod tests {
         let objects: Vec<String> = page.result.objects.iter().map(|o| o.location.to_string()).collect();
         assert_eq!(prefixes, ["p/a", "p/c"]);
         assert_eq!(objects, ["p/b"]);
+    }
+
+    #[test]
+    fn prefix_upper_bounds_byte_prefixes() {
+        assert_eq!(prefix_upper("a/b"), Some(b"a/c".to_vec()));
+        assert_eq!(prefix_upper("a\x7f"), Some(b"a\x80".to_vec()));
+        assert_eq!(prefix_upper("\u{e9}"), Some(vec![0xC3, 0xAA]));
+        assert_eq!(prefix_upper(""), None);
+    }
+
+    #[test]
+    fn metadata_reads_no_bodies_and_bounds_multibyte_prefixes() {
+        let (_directory, store) = store();
+        put_sized(&store, "a/1", 100_000);
+        put_sized(&store, "\u{e9}/1", 50_000);
+        let listed = store.metadata("a/").unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].size, 100_000);
+        assert!(listed[0].body.is_empty(), "a listing reads no bodies");
+        assert_eq!(store.metadata("\u{e9}/").unwrap().len(), 1);
+        assert!(store.metadata("\u{e8}/").unwrap().is_empty());
+        assert_eq!(store.metadata("").unwrap().len(), 2);
+    }
+
+    /// The listing rides the covering index under a prefix bound, not a full
+    /// scan. EXPLAIN the exact statement `metadata()` prepares.
+    #[test]
+    fn listing_plan_uses_the_covering_index() {
+        let (_directory, store) = store();
+        put_sized(&store, "a/1", 1000);
+        let plan_of = |bounded: bool, args: &dyn rusqlite::Params| -> Vec<String> {
+            let sql = format!("EXPLAIN QUERY PLAN {}", listing_sql(bounded));
+            store
+                .with_connection(|connection| {
+                    let mut statement = connection.prepare(&sql)?;
+                    let rows = statement.query_map(args, |row| row.get::<_, String>(3))?;
+                    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+                })
+                .unwrap()
+        };
+        let plan = plan_of(true, &params!["a/", b"a0".as_slice()]);
+        assert!(
+            plan.iter().any(|step| step.contains("SEARCH") && step.contains("objects_listing")),
+            "the listing must seek the covering index: {plan:?}"
+        );
+        assert!(
+            plan.iter().any(|step| step.contains("key<?")),
+            "the listing must bound the scan above by the prefix: {plan:?}"
+        );
+        let plan = plan_of(false, &params![""]);
+        assert!(
+            plan.iter().any(|step| step.contains("objects_listing")),
+            "the empty-prefix listing must use the covering index: {plan:?}"
+        );
     }
 }
