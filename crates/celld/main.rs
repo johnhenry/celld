@@ -5777,9 +5777,9 @@ mod streamed_length_tests {
         let preserve = method == "HEAD";
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
-            let mut reply = Some(reply);
+            let reply = std::sync::Mutex::new(Some(reply));
             let service = service_fn(move |_request: hyper::Request<Incoming>| {
-                let reply = reply.take().unwrap();
+                let reply = reply.lock().unwrap().take().unwrap();
                 async move { Ok::<_, std::convert::Infallible>(runtime_response(reply, preserve)) }
             });
             let _ = http1::Builder::new()
