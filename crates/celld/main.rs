@@ -367,12 +367,15 @@ fn forwards_worker_header(
     if preserve_representation_length && !bodyless {
         return true;
     }
-    // A streamed body the Worker sized (an explicit Content-Length, or a
-    // FixedLengthStream) keeps its length on the wire, so a client can size
-    // and range-request it (fork patch: streamed Content-Length). hyper then enforces it: a stream
-    // that ends short or runs long aborts the connection, as in workerd. A
-    // value that is not a single non-negative integer is dropped and the body
-    // goes out chunked. A buffered body never needs this: the host measures it.
+    // A streamed body of known length keeps it on the wire, so a client can
+    // size and range-request it (fork patch: streamed Content-Length). The
+    // harness puts only the body's own length here (a FixedLengthStream, an
+    // `expectedLength`, an untouched fetch() body), never a value the Worker
+    // set, as workerd does: hyper enforces the length, and a Worker-set value
+    // on a transformed stream would cut a longer body short or abort a shorter
+    // one. A value that is not a single non-negative integer is dropped and
+    // the body goes out chunked. A buffered body never needs this: the host
+    // measures it.
     streamed
         && !bodyless
         && status != StatusCode::NOT_MODIFIED
@@ -389,8 +392,19 @@ fn runtime_response(
         return response(StatusCode::INTERNAL_SERVER_ERROR, "invalid Worker status");
     };
     let streamed = worker_response.stream.is_some();
+    let mut headers = worker_response.headers;
+    // A HEAD answer keeps the Content-Length the Worker set on its streamed
+    // body, as on workerd; any other answer goes out with the body's own.
+    if let (true, true, Some(declared)) = (
+        streamed,
+        preserve_representation_length,
+        worker_response.head_content_length,
+    ) {
+        headers.retain(|(name, _)| !name.eq_ignore_ascii_case("content-length"));
+        headers.push(("content-length".to_string(), declared));
+    }
     let mut builder = Response::builder().status(status);
-    for (name, value) in worker_response.headers {
+    for (name, value) in headers {
         if !forwards_worker_header(
             &name,
             &value,
@@ -1325,6 +1339,7 @@ async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
                             stream: None,
                             write_position: None,
                             observed_position: None,
+                            head_content_length: None,
                         });
                     }
                     if response.headers().contains_key(HANDLER_FAILURE_HEADER) {
@@ -1367,6 +1382,7 @@ async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
                         // here.
                         write_position: None,
                         observed_position: None,
+                        head_content_length: None,
                     })
                 }
             };
@@ -5798,6 +5814,7 @@ mod streamed_length_tests {
             websocket: None,
             write_position: None,
             observed_position: None,
+            head_content_length: None,
         }
     }
 
@@ -5858,6 +5875,25 @@ mod streamed_length_tests {
             assert!(raw.contains("transfer-encoding: chunked"), "{bad:?}: {raw}");
             assert!(!raw.contains("content-length"), "{bad:?}: {raw}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_head_answer_keeps_the_workers_own_length() {
+        let mut reply = streamed(&[("content-length", "20")], &[], 200);
+        reply.head_content_length = Some("99".to_string());
+        let raw = wire("HEAD", reply).await;
+        assert!(raw.contains("content-length: 99\r\n"), "{raw}");
+        assert!(!raw.contains("content-length: 20"), "{raw}");
+    }
+
+    #[tokio::test]
+    async fn any_other_answer_ignores_the_workers_own_length() {
+        let mut reply = streamed(&[], &["hello", "world"], 200);
+        reply.head_content_length = Some("3".to_string());
+        let raw = wire("GET", reply).await;
+        assert!(raw.contains("transfer-encoding: chunked"), "{raw}");
+        assert!(!raw.contains("content-length"), "{raw}");
+        assert!(raw.contains("hello") && raw.contains("world"), "{raw}");
     }
 
     #[tokio::test]

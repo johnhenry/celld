@@ -1,4 +1,5 @@
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
+// Modified by John Henry (johnhenry/celld fork), 2026: fills HttpResponse::head_content_length (fork patch: streamed Content-Length). See FORK.md.
 
 // RuntimeManager is the V8 cell-host arm, so its executor and observability
 // clocks remain ambient.
@@ -1567,6 +1568,7 @@ impl RuntimeManager {
                     stream: None,
                     write_position: None,
                     observed_position: None,
+                    head_content_length: None,
                 });
             }
         };

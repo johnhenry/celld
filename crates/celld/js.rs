@@ -3,6 +3,8 @@
 // Modified by John Henry (johnhenry/celld fork), 2026: the outbound fetch budget bounds the response head, not the body
 // (fork patch: head-only fetch timeout; adapted from Cello d0e4168, Copyright Ryuz Corp, Apache-2.0); a handler that exhausts the
 // heap is terminated (fork patch: heap-exhaustion termination). See FORK.md.
+// Modified by John Henry (johnhenry/celld fork), 2026: a call while a heap termination is pending extends the limit by the
+// emergency reserve only; a streamed response reports the Worker's own Content-Length for a HEAD answer (fork patch: streamed Content-Length).
 
 // The raw V8 adapter and its child modules remain outside the Actor execution
 // domain. The Actor-reachable wake and WebSocket state is injected through
@@ -2899,25 +2901,48 @@ extern "C" fn near_heap_limit(
             .saturating_add(V8_HEAP_EMERGENCY_BYTES)
             .max(state.limit.saturating_mul(2));
     }
+    // Whether this call asks for the termination, or one it asked for has
+    // not been taken yet: the request is still on the way, so V8 is only
+    // finishing the allocations already under way (or the handler is in a
+    // long native call that checks for termination when it returns).
+    let mut already_requested = false;
     if let Some((handle, runtime_state)) = state.terminator.get() {
         if let Ok(mut termination) = runtime_state.termination.try_lock() {
-            if termination.is_none() {
-                *termination = Some(ExecutionTermination {
-                    error: "Worker exceeded memory limit".to_string(),
-                    actor_scope: None,
-                    context_id: None,
-                });
+            match termination.as_ref() {
+                None => {
+                    *termination = Some(ExecutionTermination {
+                        error: HEAP_LIMIT_TERMINATION.to_string(),
+                        actor_scope: None,
+                        context_id: None,
+                    });
+                }
+                Some(pending) => already_requested = pending.error == HEAP_LIMIT_TERMINATION,
             }
         }
         handle.terminate_execution();
     }
-    // The terminated handler still has to unwind, and the allocation that
-    // brought us here still has to succeed: give it room for one more
-    // allocation as large as the limit (see above), not just the emergency
-    // reserve.
-    current_heap_limit
-        .saturating_add(V8_HEAP_EMERGENCY_BYTES)
-        .max(current_heap_limit.saturating_add(state.limit))
+    hard_heap_limit_extension(current_heap_limit, state.limit, already_requested)
+}
+
+/// The error a handler ended by the near-heap-limit callback fails with.
+const HEAP_LIMIT_TERMINATION: &str = "Worker exceeded memory limit";
+
+/// The limit a near-heap-limit call returns once the limit is already
+/// extended (fork patch: heap-exhaustion termination). The call that requests
+/// the termination leaves room for one more allocation as large as the limit:
+/// the terminated handler still has to unwind, and the allocation that
+/// brought us here still has to succeed. A call while that termination is
+/// still pending gets only the emergency reserve, as on celld 0.6.3: each
+/// such call used to add another whole limit, so a handler whose termination
+/// was slow to land grew by a full limit per call.
+fn hard_heap_limit_extension(current: usize, limit: usize, already_requested: bool) -> usize {
+    if already_requested {
+        current.saturating_add(V8_HEAP_EMERGENCY_BYTES)
+    } else {
+        current
+            .saturating_add(V8_HEAP_EMERGENCY_BYTES)
+            .max(current.saturating_add(limit))
+    }
 }
 
 /// Live heap use, as a share of `limit`.
@@ -12677,6 +12702,7 @@ fn read_response(scope: &mut v8::PinScope, ret: v8::Local<v8::Value>) -> Result<
     let hk = v8::String::new(scope, "headersJson").unwrap();
     let wk = v8::String::new(scope, "wsTargetJson").unwrap();
     let worker_wk = v8::String::new(scope, "workerSocketId").unwrap();
+    let dk = v8::String::new(scope, "declaredLength").unwrap();
     let status = out
         .get(scope, sk.into())
         .and_then(|v| v.uint32_value(scope))
@@ -12714,6 +12740,13 @@ fn read_response(scope: &mut v8::PinScope, ret: v8::Local<v8::Value>) -> Result<
         .get(scope, hk.into())
         .and_then(|v| serde_json::from_str(&v.to_rust_string_lossy(scope)).ok())
         .unwrap_or_default();
+    // The Content-Length the Worker set on a streamed body, kept for a HEAD
+    // answer only; the headers carry the body's own length (fork patch:
+    // streamed Content-Length).
+    let head_content_length = out
+        .get(scope, dk.into())
+        .filter(|value| value.is_string())
+        .map(|value| value.to_rust_string_lossy(scope));
     let ws_json = out
         .get(scope, wk.into())
         .map(|v| v.to_rust_string_lossy(scope))
@@ -12759,7 +12792,34 @@ fn read_response(scope: &mut v8::PinScope, ret: v8::Local<v8::Value>) -> Result<
         websocket,
         write_position: None,
         observed_position: None,
+        head_content_length,
     })
+}
+
+#[cfg(test)]
+mod heap_limit_tests {
+    use super::*;
+
+    const MB: usize = 1024 * 1024;
+
+    #[test]
+    fn the_terminating_call_leaves_room_for_one_allocation_as_large_as_the_limit() {
+        assert_eq!(hard_heap_limit_extension(256 * MB, 128 * MB, false), 384 * MB);
+    }
+
+    #[test]
+    fn a_call_while_the_termination_is_pending_adds_only_the_reserve() {
+        assert_eq!(
+            hard_heap_limit_extension(384 * MB, 128 * MB, true),
+            384 * MB + V8_HEAP_EMERGENCY_BYTES
+        );
+        // Repeated calls grow the limit by the reserve each, not by the limit.
+        let mut limit = hard_heap_limit_extension(256 * MB, 128 * MB, false);
+        for _ in 0..10 {
+            limit = hard_heap_limit_extension(limit, 128 * MB, true);
+        }
+        assert_eq!(limit, 384 * MB + 10 * V8_HEAP_EMERGENCY_BYTES);
+    }
 }
 
 #[cfg(celld_internal_tests)]

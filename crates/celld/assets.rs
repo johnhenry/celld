@@ -1,4 +1,5 @@
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
+// Modified by John Henry (johnhenry/celld fork), 2026: fills HttpResponse::head_content_length (fork patch: streamed Content-Length). See FORK.md.
 
 // Asset download and cache maintenance execute outside the Actor execution
 // domain.
@@ -405,6 +406,7 @@ impl AssetResolver {
                 websocket: None,
                 write_position: None,
                 observed_position: None,
+                head_content_length: None,
             });
         }
         let path = url::Url::parse(url).context("invalid assets binding URL")?;
@@ -457,6 +459,7 @@ impl AssetResolver {
             websocket: None,
             write_position: None,
             observed_position: None,
+            head_content_length: None,
         })
     }
 
