@@ -34,6 +34,7 @@ timeout with an idle-bounded response body in crates/celld/http_streams.rs and
 crates/celld/js.rs (Cello commit d0e4168), and the `--state` option of `celld dev`
 in crates/celld/dev.rs (Cello commit 694395b), and the idea of trimming a live
 epoch's compacted L0 objects in the dev store in crates/celld/ltx_repl.rs
-(Cello commit a10eebd). The files carry Cello's
+(Cello commit a10eebd), and the union-of-imports external stubs for Worker
+Loader bundles in crates/celld/js/modules.rs (Cello commit 5a7db54). The files carry Cello's
 "Modified by Ryuz Corp" provenance in their headers. The johnhenry/celld fork's own
 modifications are listed in FORK.md.
