@@ -49,6 +49,7 @@ complete record of modifications.
 | 0.6.3-cellr.2 | A handler that exhausts the V8 heap is terminated from the near-heap-limit callback ("Worker exceeded memory limit", 500) instead of running on with a slowly extended limit until the 300 s handler budget (celld 0.6.3 exited with SIGTRAP or hung for minutes); the isolate serves again once its heap drains. | `tests/cellr/e2e/heap.test.mjs` | Own implementation |
 | 0.6.3-cellr.2 | A streamed Worker response keeps a valid single-integer `Content-Length` (explicit, or implied by a `FixedLengthStream` body, or passed through from `fetch()`), so it goes out sized instead of chunked and can be range-requested. Invalid values are dropped (chunked); 1xx, 204 and 304 never carry one. | wire tests in `main.rs`; `tests/cellr/e2e/streamed-length.test.mjs` | Own implementation |
 | 0.6.3-cellr.2 | `main.rs` `response()` labels JSON object/array bodies `application/json` and everything else `text/plain; charset=utf-8` (it labelled every body JSON, so JSON clients failed to parse plain-text errors). | unit tests in `main.rs` | Own implementation |
+| 0.6.3-cellr.3 | `celld dev --state DIR` (or `CELLD_DEV_STATE`, the flag wins) keeps the local state in DIR instead of `PROJECT/.celld/dev`; an empty or whitespace value is unset. The default is unchanged: it gets no marker file and `--clean` still deletes it by its `.celld/dev` suffix. An explicit directory is guarded: `celld dev` writes a `.celld-dev-state` marker into it, refuses to adopt a non-empty directory that has neither the marker nor a `celld dev` store (`objects.sqlite3`), and `--clean` deletes it only when the marker proves celld created it (a missing directory is already clean). The file watcher ignores an in-project state directory, in either symlink spelling, so state writes never trigger a rebuild loop. `celld d1 --local` is not in 0.6.3, so there is no flag there. Fixes denoland/celld#302. | `cargo test -p celld --lib dev_tests`; `tests/cellr/e2e/state.test.mjs` | Adapted from Cello (github.com/ryuzcorp/cello) commit 694395b, Copyright Ryuz Corp, Apache-2.0 (own environment variable name, no adoption marker for the default directory, existing stores adopted) |
 
 ## Building
 
@@ -74,7 +75,8 @@ nix shell nixpkgs#rustc nixpkgs#cargo nixpkgs#gcc nixpkgs#gnumake \
 streamed framing); upstream's own `celld_internal_tests` suites are not in the
 public repository. `tests/cellr/e2e/` holds black-box tests that boot `celld dev`
 on a fixture (fetch timeout, streamed Content-Length, heap exhaustion):
-`CELLD=/path/to/celld nix shell nixpkgs#nodejs nixpkgs#esbuild --command node --test tests/cellr/e2e/`.
+`CELLD=/path/to/celld nix shell nixpkgs#nodejs nixpkgs#esbuild --command node --test tests/cellr/e2e/*.test.mjs`
+(use the glob: the directory form fails on Node 24).
 
 ### Reference build
 
