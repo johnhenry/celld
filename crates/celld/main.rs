@@ -5745,3 +5745,85 @@ mod response_label_tests {
         assert!(!content_type(&reply).contains("json"));
     }
 }
+
+#[cfg(test)]
+mod streamed_length_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn streamed(headers: &[(&str, &str)], chunks: &[&str], status: u16) -> celld::js::HttpResponse {
+        let chunks: Vec<Result<Vec<u8>, String>> =
+            chunks.iter().map(|c| Ok(c.as_bytes().to_vec())).collect();
+        celld::js::HttpResponse {
+            status,
+            body: Vec::new(),
+            stream: Some(Box::pin(futures_util::stream::iter(chunks))),
+            headers: headers
+                .iter()
+                .map(|(n, v)| (n.to_string(), v.to_string()))
+                .collect(),
+            websocket: None,
+            write_position: None,
+            observed_position: None,
+        }
+    }
+
+    /// Serve `reply` once on a loopback socket and return the raw bytes a
+    /// client reads: this is the framing the wire carries, not what the
+    /// builder was handed.
+    async fn wire(method: &str, reply: celld::js::HttpResponse) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let preserve = method == "HEAD";
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut reply = Some(reply);
+            let service = service_fn(move |_request: hyper::Request<Incoming>| {
+                let reply = reply.take().unwrap();
+                async move { Ok::<_, std::convert::Infallible>(runtime_response(reply, preserve)) }
+            });
+            let _ = http1::Builder::new()
+                .serve_connection(TokioIo::new(stream), service)
+                .await;
+        });
+        let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
+        client
+            .write_all(format!("{method} / HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        let mut raw = Vec::new();
+        client.read_to_end(&mut raw).await.unwrap();
+        let _ = server.await;
+        String::from_utf8_lossy(&raw).to_ascii_lowercase()
+    }
+
+    #[tokio::test]
+    async fn a_streamed_body_with_a_content_length_goes_out_sized() {
+        let raw = wire("GET", streamed(&[("content-length", "10")], &["hello", "world"], 200)).await;
+        assert!(raw.contains("content-length: 10\r\n"), "{raw}");
+        assert!(!raw.contains("transfer-encoding"), "{raw}");
+        assert!(raw.ends_with("\r\n\r\nhelloworld"), "{raw}");
+    }
+
+    #[tokio::test]
+    async fn a_streamed_body_without_a_length_stays_chunked() {
+        let raw = wire("GET", streamed(&[], &["hello", "world"], 200)).await;
+        assert!(raw.contains("transfer-encoding: chunked"), "{raw}");
+        assert!(!raw.contains("content-length"), "{raw}");
+    }
+
+    #[tokio::test]
+    async fn an_invalid_declared_length_is_dropped_and_the_body_is_chunked() {
+        for bad in ["abc", "-1", "10, 10", "1e3", ""] {
+            let raw = wire("GET", streamed(&[("content-length", bad)], &["hi"], 200)).await;
+            assert!(raw.contains("transfer-encoding: chunked"), "{bad:?}: {raw}");
+            assert!(!raw.contains("content-length"), "{bad:?}: {raw}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_204_never_carries_a_length() {
+        let raw = wire("GET", streamed(&[("content-length", "5")], &[], 204)).await;
+        assert!(!raw.contains("content-length"), "{raw}");
+    }
+}
