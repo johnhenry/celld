@@ -1,6 +1,7 @@
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 // Modified by John Henry (johnhenry/celld fork), 2026: the outbound fetch budget bounds the response head, not the body
-// (fork patch: head-only fetch timeout; adapted from Cello d0e4168, Copyright Ryuz Corp, Apache-2.0). See FORK.md.
+// (fork patch: head-only fetch timeout; adapted from Cello d0e4168, Copyright Ryuz Corp, Apache-2.0); a handler that exhausts the
+// heap is terminated (fork patch: heap-exhaustion termination). See FORK.md.
 
 // The raw V8 adapter and its child modules remain outside the Actor execution
 // domain. The Actor-reachable wake and WebSocket state is injected through
@@ -2378,6 +2379,10 @@ struct HeapLimitState {
     /// the current one.
     limit: usize,
     last_gc_nudge: Mutex<Option<Instant>>,
+    /// What the near-limit callback ends the running handler with: the
+    /// isolate's handle and the slot a termination's cause is read back from.
+    /// Set once, after the isolate and its runtime state exist (fork patch: heap-exhaustion termination).
+    terminator: OnceLock<(v8::IsolateHandle, Arc<ActorRuntimeState>)>,
     /// An explicit admission refusal cannot use the condemnation flag because
     /// recovery clears that flag at the next turn.
     #[cfg(celld_internal_tests)]
@@ -2860,6 +2865,26 @@ extern "C" fn near_heap_limit(
     // removes this callback before the isolate (and its slots) are destroyed.
     let state = unsafe { &*(data as *const HeapLimitState) };
     state.excessively_exceeded.store(true, Ordering::Relaxed);
+    // End the handler that is allocating. Without this the extension below
+    // only postpones the limit: a handler that keeps allocating hit the
+    // callback again and again, each time getting a little more room, and ran
+    // until its CPU or handler budget ended it, minutes later, with every
+    // other request on the isolate stuck behind it (fork patch: heap-exhaustion termination). The
+    // termination is recorded the way the CPU watchdog records its own, so the
+    // request fails with a 500 that names the cause, and the isolate serves
+    // again once `recover_heap` sees its heap drain.
+    if let Some((handle, runtime_state)) = state.terminator.get() {
+        if let Ok(mut termination) = runtime_state.termination.try_lock() {
+            if termination.is_none() {
+                *termination = Some(ExecutionTermination {
+                    error: "Worker exceeded memory limit".to_string(),
+                    actor_scope: None,
+                    context_id: None,
+                });
+            }
+        }
+        handle.terminate_execution();
+    }
     // V8 fatally aborts the process if a near-limit callback does not extend
     // the limit. This reserve lets JS observe condemnation and unwind.
     //
@@ -5821,6 +5846,7 @@ impl Worker {
             excessively_exceeded: AtomicBool::new(false),
             limit: original_heap_limit,
             last_gc_nudge: Mutex::new(None),
+            terminator: OnceLock::new(),
             #[cfg(celld_internal_tests)]
             forced_admission_refusal: AtomicBool::new(false),
         });
@@ -5835,6 +5861,9 @@ impl Worker {
         let loader_owner = LoaderOwner::fresh(script_name, config.generation);
         let heap_limit_state_ptr =
             Arc::as_ptr(&heap_limit_state) as *mut HeapLimitState as *mut std::ffi::c_void;
+        let _ = heap_limit_state
+            .terminator
+            .set((isolate.thread_safe_handle(), runtime_state.clone()));
         isolate.set_slot(heap_limit_state);
         isolate.set_slot(runtime_state.clone());
         isolate.set_slot(Arc::new(ModuleRegistry::default()));
