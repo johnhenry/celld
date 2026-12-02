@@ -32,6 +32,8 @@ Apache-2.0: the covering listing index and prefix-bounded LIST in
 crates/celld/local_store.rs (Cello commit 4695c31) and the head-only fetch
 timeout with an idle-bounded response body in crates/celld/http_streams.rs and
 crates/celld/js.rs (Cello commit d0e4168), and the `--state` option of `celld dev`
-in crates/celld/dev.rs (Cello commit 694395b). The files carry Cello's
+in crates/celld/dev.rs (Cello commit 694395b), and the idea of trimming a live
+epoch's compacted L0 objects in the dev store in crates/celld/ltx_repl.rs
+(Cello commit a10eebd). The files carry Cello's
 "Modified by Ryuz Corp" provenance in their headers. The johnhenry/celld fork's own
 modifications are listed in FORK.md.
