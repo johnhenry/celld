@@ -1,0 +1,539 @@
+{
+ "hmac sign with a verify-only key": {
+  "ok": false,
+  "name": "InvalidAccessError",
+  "message": "Requested key usage \"sign\" does not match any usage listed in this CryptoKey."
+ },
+ "aes-gcm encrypt with a decrypt-only key": {
+  "ok": false,
+  "name": "InvalidAccessError",
+  "message": "Requested key usage \"encrypt\" does not match any usage listed in this CryptoKey."
+ },
+ "aes-gcm decrypt with an encrypt-only key": {
+  "ok": false,
+  "name": "InvalidAccessError",
+  "message": "Requested key usage \"decrypt\" does not match any usage listed in this CryptoKey."
+ },
+ "hkdf deriveBits with a deriveKey-only key": {
+  "ok": false,
+  "name": "InvalidAccessError",
+  "message": "Requested key usage \"deriveBits\" does not match any usage listed in this CryptoKey."
+ },
+ "hmac sign with an ECDSA private key": {
+  "ok": false,
+  "name": "InvalidAccessError",
+  "message": "Requested algorithm \"HMAC\" does not match this CryptoKey's algorithm \"ECDSA\"."
+ },
+ "hmac verify with a sign-only key": {
+  "ok": false,
+  "name": "InvalidAccessError",
+  "message": "Requested key usage \"verify\" does not match any usage listed in this CryptoKey."
+ },
+ "aes-cbc encrypt with a decrypt-only key": {
+  "ok": false,
+  "name": "InvalidAccessError",
+  "message": "Requested key usage \"encrypt\" does not match any usage listed in this CryptoKey."
+ },
+ "aes-ctr decrypt with an encrypt-only key": {
+  "ok": false,
+  "name": "InvalidAccessError",
+  "message": "Requested key usage \"decrypt\" does not match any usage listed in this CryptoKey."
+ },
+ "aes-gcm encrypt with a wrapKey-only key": {
+  "ok": false,
+  "name": "InvalidAccessError",
+  "message": "Requested key usage \"encrypt\" does not match any usage listed in this CryptoKey."
+ },
+ "ecdsa sign with the public key": {
+  "ok": false,
+  "name": "InvalidAccessError",
+  "message": "Requested key usage \"sign\" does not match any usage listed in this CryptoKey."
+ },
+ "ecdsa verify with the private key": {
+  "ok": false,
+  "name": "InvalidAccessError",
+  "message": "Requested key usage \"verify\" does not match any usage listed in this CryptoKey."
+ },
+ "ed25519 sign with the public key": {
+  "ok": false,
+  "name": "InvalidAccessError",
+  "message": "Requested key usage \"sign\" does not match any usage listed in this CryptoKey."
+ },
+ "rsassa sign with the public key": {
+  "ok": false,
+  "name": "InvalidAccessError",
+  "message": "Requested key usage \"sign\" does not match any usage listed in this CryptoKey."
+ },
+ "rsa-pss verify with the private key": {
+  "ok": false,
+  "name": "InvalidAccessError",
+  "message": "Requested key usage \"verify\" does not match any usage listed in this CryptoKey."
+ },
+ "rsa-oaep encrypt with the private key": {
+  "ok": false,
+  "name": "InvalidAccessError",
+  "message": "Requested key usage \"encrypt\" does not match any usage listed in this CryptoKey."
+ },
+ "rsa-oaep decrypt with the public key": {
+  "ok": false,
+  "name": "InvalidAccessError",
+  "message": "Requested key usage \"decrypt\" does not match any usage listed in this CryptoKey."
+ },
+ "pbkdf2 deriveBits with a deriveKey-only key": {
+  "ok": false,
+  "name": "InvalidAccessError",
+  "message": "Requested key usage \"deriveBits\" does not match any usage listed in this CryptoKey."
+ },
+ "hkdf deriveKey with a deriveBits-only key": {
+  "ok": false,
+  "name": "InvalidAccessError",
+  "message": "Requested key usage \"deriveKey\" does not match any usage listed in this CryptoKey."
+ },
+ "ecdh deriveBits with a deriveKey-only key": {
+  "ok": false,
+  "name": "InvalidAccessError",
+  "message": "Requested key usage \"deriveBits\" does not match any usage listed in this CryptoKey."
+ },
+ "ecdh deriveKey with a deriveBits-only key": {
+  "ok": false,
+  "name": "InvalidAccessError",
+  "message": "Requested key usage \"deriveKey\" does not match any usage listed in this CryptoKey."
+ },
+ "aes-gcm wrapKey with an encrypt-only wrapping key": {
+  "ok": false,
+  "name": "InvalidAccessError",
+  "message": "Requested key usage \"wrapKey\" does not match any usage listed in this CryptoKey."
+ },
+ "aes-gcm unwrapKey with a decrypt-only key": {
+  "ok": false,
+  "name": "InvalidAccessError",
+  "message": "Requested key usage \"unwrapKey\" does not match any usage listed in this CryptoKey."
+ },
+ "rsa-oaep wrapKey with an encrypt-only public key": {
+  "ok": false,
+  "name": "InvalidAccessError",
+  "message": "Requested key usage \"wrapKey\" does not match any usage listed in this CryptoKey."
+ },
+ "wrapKey of a non-extractable key": {
+  "ok": false,
+  "name": "InvalidAccessError",
+  "message": "Attempt to export non-extractable AES-GCM key."
+ },
+ "aes-cbc encrypt with an AES-GCM key": {
+  "ok": false,
+  "name": "InvalidAccessError",
+  "message": "Requested algorithm \"AES-CBC\" does not match this CryptoKey's algorithm \"AES-GCM\"."
+ },
+ "aes-gcm decrypt with an AES-CTR key": {
+  "ok": false,
+  "name": "InvalidAccessError",
+  "message": "Requested algorithm \"AES-GCM\" does not match this CryptoKey's algorithm \"AES-CTR\"."
+ },
+ "rsa-pss sign with an RSASSA key": {
+  "ok": false,
+  "name": "InvalidAccessError",
+  "message": "Requested algorithm \"RSA-PSS\" does not match this CryptoKey's algorithm \"RSASSA-PKCS1-v1_5\"."
+ },
+ "ecdsa verify with an Ed25519 key": {
+  "ok": false,
+  "name": "InvalidAccessError",
+  "message": "Requested algorithm \"ECDSA\" does not match this CryptoKey's algorithm \"Ed25519\"."
+ },
+ "pbkdf2 deriveBits with an HKDF key": {
+  "ok": false,
+  "name": "InvalidAccessError",
+  "message": "Requested algorithm \"PBKDF2\" does not match this CryptoKey's algorithm \"HKDF\"."
+ },
+ "hkdf deriveBits with an HMAC key": {
+  "ok": false,
+  "name": "InvalidAccessError",
+  "message": "Requested algorithm \"HKDF\" does not match this CryptoKey's algorithm \"HMAC\"."
+ },
+ "ecdh deriveBits with an X25519 private key": {
+  "ok": false,
+  "name": "InvalidAccessError",
+  "message": "Requested algorithm \"ECDH\" does not match this CryptoKey's algorithm \"X25519\"."
+ },
+ "aes-gcm encrypt with an HMAC key": {
+  "ok": false,
+  "name": "InvalidAccessError",
+  "message": "Requested algorithm \"AES-GCM\" does not match this CryptoKey's algorithm \"HMAC\"."
+ },
+ "a wrong algorithm is reported before a missing usage": {
+  "ok": false,
+  "name": "InvalidAccessError",
+  "message": "Requested algorithm \"HMAC\" does not match this CryptoKey's algorithm \"ECDSA\"."
+ },
+ "ecdh deriveBits with an ECDSA public key": {
+  "ok": false,
+  "name": "InvalidAccessError",
+  "message": "Private key for derivation is using \"ECDH\" while public key is using \"ECDSA\"."
+ },
+ "ecdh deriveBits with a private key as the peer": {
+  "ok": false,
+  "name": "InvalidAccessError",
+  "message": "The provided key has type \"private\", not \"public\""
+ },
+ "x25519 deriveBits with an ECDH public key": {
+  "ok": false,
+  "name": "InvalidAccessError",
+  "message": "Base X25519 private key cannot be used to derive a key from a peer ECDH public key"
+ },
+ "ecdh deriveBits with a P-384 peer": {
+  "ok": false,
+  "name": "InvalidAccessError",
+  "message": "Private key for derivation is using curve \"P-256\" while public key is using \"P-384\"."
+ },
+ "importKey HMAC with encrypt": {
+  "ok": false,
+  "name": "SyntaxError",
+  "message": "Attempt to import secret HMAC key with invalid usage \"encrypt\"."
+ },
+ "importKey HMAC with no usages": {
+  "ok": false,
+  "name": "SyntaxError",
+  "message": "Secret/private CryptoKeys must have at least one usage."
+ },
+ "importKey AES-GCM with sign": {
+  "ok": false,
+  "name": "SyntaxError",
+  "message": "Attempt to import secret AES-GCM key with invalid usage \"sign\"."
+ },
+ "importKey AES-CBC with no usages": {
+  "ok": false,
+  "name": "SyntaxError",
+  "message": "Secret/private CryptoKeys must have at least one usage."
+ },
+ "importKey HKDF with encrypt": {
+  "ok": false,
+  "name": "SyntaxError",
+  "message": "Attempt to import secret HKDF key with invalid usage \"encrypt\"."
+ },
+ "importKey PBKDF2 with no usages": {
+  "ok": false,
+  "name": "SyntaxError",
+  "message": "Secret/private CryptoKeys must have at least one usage."
+ },
+ "importKey ECDSA spki with sign": {
+  "ok": false,
+  "name": "SyntaxError",
+  "message": "Attempt to import public ECDSA key with invalid usage \"sign\"."
+ },
+ "importKey ECDSA pkcs8 with verify": {
+  "ok": false,
+  "name": "SyntaxError",
+  "message": "Attempt to import private ECDSA key with invalid usage \"verify\"."
+ },
+ "importKey ECDSA pkcs8 with no usages": {
+  "ok": false,
+  "name": "SyntaxError",
+  "message": "Secret/private CryptoKeys must have at least one usage."
+ },
+ "importKey ECDH spki with deriveBits": {
+  "ok": false,
+  "name": "SyntaxError",
+  "message": "Attempt to import public ECDH key with invalid usage \"deriveBits\"."
+ },
+ "importKey Ed25519 raw with sign": {
+  "ok": false,
+  "name": "SyntaxError",
+  "message": "Attempt to import public Ed25519 key with invalid usage \"sign\"."
+ },
+ "importKey RSA-OAEP spki with decrypt": {
+  "ok": false,
+  "name": "SyntaxError",
+  "message": "Attempt to import public RSA-OAEP key with invalid usage \"decrypt\"."
+ },
+ "importKey RSA-PSS jwk private with verify": {
+  "ok": false,
+  "name": "SyntaxError",
+  "message": "Attempt to import private RSA-PSS key with invalid usage \"verify\"."
+ },
+ "generateKey HMAC with no usages": {
+  "ok": false,
+  "name": "SyntaxError",
+  "message": "Secret/private CryptoKeys must have at least one usage."
+ },
+ "generateKey AES-GCM with sign": {
+  "ok": false,
+  "name": "SyntaxError",
+  "message": "Attempt to generate AES-GCM key with invalid usage \"sign\"."
+ },
+ "generateKey ECDSA with deriveBits": {
+  "ok": false,
+  "name": "SyntaxError",
+  "message": "Attempt to generate ECDSA key with invalid usage \"deriveBits\"."
+ },
+ "generateKey ECDSA with verify only": {
+  "ok": false,
+  "name": "SyntaxError",
+  "message": "Attempt to generate asymmetric keys with no valid private key usages."
+ },
+ "generateKey ECDH with sign": {
+  "ok": false,
+  "name": "SyntaxError",
+  "message": "Attempt to generate ECDH key with invalid usage \"sign\"."
+ },
+ "generateKey Ed25519 with encrypt": {
+  "ok": false,
+  "name": "SyntaxError",
+  "message": "Attempt to generate Ed25519 key with invalid usage \"encrypt\"."
+ },
+ "generateKey X25519 with no usages": {
+  "ok": false,
+  "name": "SyntaxError",
+  "message": "Attempt to generate asymmetric keys with no valid private key usages."
+ },
+ "deriveKey into AES-GCM with sign": {
+  "ok": false,
+  "name": "SyntaxError",
+  "message": "Attempt to import secret AES-GCM key with invalid usage \"sign\"."
+ },
+ "deriveKey into HMAC with no usages": {
+  "ok": false,
+  "name": "SyntaxError",
+  "message": "Secret/private CryptoKeys must have at least one usage."
+ },
+ "unwrapKey into HMAC with encrypt": {
+  "ok": false,
+  "name": "SyntaxError",
+  "message": "Attempt to import secret HMAC key with invalid usage \"encrypt\"."
+ },
+ "hmac round trip": {
+  "ok": true,
+  "v": {
+   "sig": "d42d6afb45f6f5fe9d6ae6a2f7c331e50cf14540995da07a659d02d1077625a2",
+   "ok": true
+  }
+ },
+ "hmac SHA-512 with both usages": {
+  "ok": true,
+  "v": {
+   "sig": "c180690483b037dff81b8f6339684810e2e0aaf701a2ec481120f7648b244244c97e860bb5bef6e68340b0bf24da0a0b9c87b3231e5e10dfeb1d3fda09ec5013",
+   "ok": true
+  }
+ },
+ "algorithm names match case-insensitively": {
+  "ok": true,
+  "v": "d42d6afb45f6f5fe9d6ae6a2f7c331e50cf14540995da07a659d02d1077625a2"
+ },
+ "aes-gcm round trip": {
+  "ok": true,
+  "v": {
+   "ct": "240b4ebc592778f3690ba20ddbff2d136730ff4dcfdf5ce1f05b0f0d6c3b8cd84ccdff",
+   "ok": true
+  }
+ },
+ "aes-cbc round trip": {
+  "ok": true,
+  "v": {
+   "ct": "805c539c09392d0b698355d6637944abf6ba0f0b8f5fbde25bf3562c99bcd86f",
+   "ok": true
+  }
+ },
+ "aes-ctr round trip": {
+  "ok": true,
+  "v": {
+   "ct": "43bd80ccb94577375291e1dc2ffa7b4233230e",
+   "ok": true
+  }
+ },
+ "aes-128-gcm generated key round trip": {
+  "ok": true,
+  "v": {
+   "usages": [
+    "encrypt",
+    "decrypt"
+   ],
+   "ok": true
+  }
+ },
+ "hkdf deriveBits": {
+  "ok": true,
+  "v": "decf77da23063fd9d873dbbe369f837a37a385d7056cb9269008e6373583f5e0"
+ },
+ "hkdf deriveKey into AES-GCM": {
+  "ok": true,
+  "v": {
+   "alg": {
+    "name": "AES-GCM",
+    "length": 256
+   },
+   "usages": [
+    "encrypt",
+    "decrypt"
+   ],
+   "raw": "decf77da23063fd9d873dbbe369f837a37a385d7056cb9269008e6373583f5e0",
+   "ct": "52e8e2a317b7c0f93e13bd027cf1a47e0b3c056d1cb0ab347a3579305be4e646b72157"
+  }
+ },
+ "pbkdf2 deriveBits": {
+  "ok": true,
+  "v": "20c884df24900d1cf970023e763d11e52794b374d05a3d414ec9c98b7e8ff6d2"
+ },
+ "pbkdf2 deriveKey into HMAC": {
+  "ok": true,
+  "v": {
+   "type": "secret",
+   "usages": [
+    "sign"
+   ],
+   "sig": "950b9eb78fc6093ec331039c65dfa51387f89a8e90ede7037bf80a4d8d2efa90"
+  }
+ },
+ "ecdsa round trip": {
+  "ok": true,
+  "v": {
+   "pub": [
+    "verify"
+   ],
+   "priv": [
+    "sign"
+   ],
+   "ok": true
+  }
+ },
+ "ecdsa public key re-imported for verify": {
+  "ok": true,
+  "v": true
+ },
+ "ecdh deriveBits both ways": {
+  "ok": true,
+  "v": {
+   "pub": [],
+   "priv": [
+    "deriveKey",
+    "deriveBits"
+   ],
+   "ok": true,
+   "len": 32
+  }
+ },
+ "ecdh deriveKey both ways": {
+  "ok": true,
+  "v": true
+ },
+ "ecdh peer imported with no usages": {
+  "ok": true,
+  "v": true
+ },
+ "ed25519 round trip": {
+  "ok": true,
+  "v": {
+   "pub": [
+    "verify"
+   ],
+   "priv": [
+    "sign"
+   ],
+   "ok": true
+  }
+ },
+ "x25519 deriveBits both ways": {
+  "ok": true,
+  "v": {
+   "pub": [],
+   "priv": [
+    "deriveKey",
+    "deriveBits"
+   ],
+   "ok": true
+  }
+ },
+ "rsassa round trip": {
+  "ok": true,
+  "v": {
+   "pub": [
+    "verify"
+   ],
+   "priv": [
+    "sign"
+   ],
+   "ok": true
+  }
+ },
+ "rsa-pss round trip": {
+  "ok": true,
+  "v": true
+ },
+ "rsa-oaep round trip and generated usages": {
+  "ok": true,
+  "v": {
+   "pub": [
+    "encrypt",
+    "wrapKey"
+   ],
+   "priv": [
+    "decrypt",
+    "unwrapKey"
+   ],
+   "ok": true
+  }
+ },
+ "aes-gcm wrapKey/unwrapKey": {
+  "ok": true,
+  "v": {
+   "wrapped": "5062299f2c5717970a22ca74b8854d3c114e958fc2cc70f555f317d3f7512b29f7799fea93b46f029cd4d165e27da434",
+   "usages": [
+    "sign"
+   ],
+   "sig": "d42d6afb45f6f5fe9d6ae6a2f7c331e50cf14540995da07a659d02d1077625a2"
+  }
+ },
+ "aes-cbc wrapKey/unwrapKey": {
+  "ok": true,
+  "v": {
+   "wrapped": "4472ecc91064b1b4da0dc153337679cdf6d042dc966e0fc3938b81923b75c93f46646923c7395384458a3d3c64a29b71",
+   "raw": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+  }
+ },
+ "rsa-oaep wrapKey/unwrapKey": {
+  "ok": true,
+  "v": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+ },
+ "rsa-pss verify with another saltLength": {
+  "ok": true,
+  "v": {
+   "same": true,
+   "other": false
+  }
+ },
+ "rsa-pss sign without saltLength": {
+  "ok": false,
+  "name": "DataError",
+  "message": "Failed to provide salt for RSA-PSS key operation which requires a salt"
+ },
+ "rsa-pss verify without saltLength": {
+  "ok": false,
+  "name": "TypeError",
+  "message": "Failed to provide salt for RSA-PSS key operation which requires a salt"
+ },
+ "NODE-ED25519 key used as Ed25519": {
+  "ok": false,
+  "name": "InvalidAccessError",
+  "message": "Requested algorithm \"Ed25519\" does not match this CryptoKey's algorithm \"NODE-ED25519\"."
+ },
+ "an algorithm mutated on a key copy does not reach the key": {
+  "ok": true,
+  "v": {
+   "same": true,
+   "hash": "SHA-256",
+   "usages": [
+    "sign"
+   ]
+  }
+ },
+ "public keys may have no usages": {
+  "ok": true,
+  "v": {
+   "type": "public",
+   "usages": []
+  }
+ },
+ "a key reports the usages it was made with": {
+  "ok": true,
+  "v": [
+   "verify"
+  ]
+ }
+}
