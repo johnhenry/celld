@@ -7,8 +7,9 @@
 // A CryptoKey's usages, algorithm, extractability and material live only in
 // internal slots: the material is not reachable from guest code, guest
 // `new CryptoKey()` throws, an object that merely inherits from
-// CryptoKey.prototype is not a key, the properties are frozen copies, and a
-// structured clone keeps enforcing usages. With WORKERD set, /isolation and
+// CryptoKey.prototype is not a key, the properties are frozen copies read
+// through non-configurable accessors, and a key does not structured-clone
+// (DataCloneError, as on workerd). With WORKERD set, /isolation and
 // /usages (key usages each algorithm accepts on import and generate) also run
 // on workerd and must answer the same.
 import test, { before, after } from "node:test";
@@ -44,7 +45,7 @@ test("CryptoKey state lives in internal slots", async () => {
     ["InvalidAccessError", "Requested key usage \"sign\" does not match any usage listed in this CryptoKey."]);
 });
 
-test("key properties are frozen copies and a clone keeps its usages", async () => {
+test("key properties are frozen copies, keys keep their slots, and a key does not clone", async () => {
   const strict = await json(node, "/isolation-strict");
   assert.equal(strict.mutation.same, true, "mutating key.algorithm changed the HMAC hash");
   assert.equal(strict.mutation.reported, "SHA-256", "the key reported the mutated hash");
@@ -53,11 +54,10 @@ test("key properties are frozen copies and a clone keeps its usages", async () =
   assert.deepEqual(strict.usernameAfterPush, ["sign"], "usages changed");
   assert.equal(strict.algorithmFrozen, true);
   assert.equal(strict.usagesFrozen, true);
-  assert.deepEqual(strict.descriptor, { accessor: true, enumerable: true, configurable: true });
-  assert.deepEqual(strict.cloneUsages, ["verify"], "clone lost usages");
-  assert.equal(strict.cloneSign.ok, false);
-  assert.deepEqual(error(strict.cloneSign.error),
-    ["InvalidAccessError", "Requested key usage \"sign\" does not match any usage listed in this CryptoKey."]);
+  assert.deepEqual(strict.descriptor, { accessor: true, enumerable: true, configurable: false });
+  assert.equal(strict.clone.ok, false, "a CryptoKey cloned");
+  assert.deepEqual(error(strict.clone.error),
+    ["DataCloneError", "Could not serialize object of type \"CryptoKey\". This type does not support serialization."]);
 });
 
 // celld has no AES-KW, so the fixture's AES-KW rows (import and generate)

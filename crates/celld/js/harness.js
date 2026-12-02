@@ -1,5 +1,5 @@
-// Modified by John Henry (johnhenry/celld fork): a loaded Worker's 101 carries its webSocket target to the caller (denoland/celld#305).
-// Modified by John Henry (johnhenry/celld fork), 2026: a streamed response body's Content-Length is the body's own length (FixedLengthStream, expectedLength, or an untouched host body), never a Worker-set header (fork patch: streamed Content-Length); a CryptoKey clones through crypto.js's internal key factory (fork patch: Web Crypto key checks). See FORK.md.
+// Modified by John Henry (johnhenry/celld fork): a loaded Worker's 101 carries its webSocket target to the caller (denoland/celld#305); join targets live in a harness-private map, never in guest-visible properties or constructor arguments.
+// Modified by John Henry (johnhenry/celld fork), 2026: a streamed response body's Content-Length is the body's own length (FixedLengthStream, expectedLength, or an untouched host body), never a Worker-set header (fork patch: streamed Content-Length); structuredClone() refuses a CryptoKey with DataCloneError, as workerd does (fork patch: Web Crypto key checks). See FORK.md.
 // The DO object model and the Cloudflare-compatible runtime surface, run
 // once per isolate by `js.rs::install_harness` after the Web-API prelude.
 // Lived as a 4,000-line raw string inside js.rs until 2026-07-29; it is a
@@ -287,6 +287,27 @@ for (const bodyStream of [CelldBodyStream, CelldHttpBodyStream]) {
     value: ReadableStream, writable: true, configurable: true,
   });
 }
+// The join target of a socket that lives in another isolate, keyed by the
+// Response or WebSocket that carries it. Only harness code records one: from
+// what the host answered a subrequest with, or for a socket this isolate
+// accepted. Guest code can neither read nor forge a target -- not through a
+// Response's init, a WebSocket's constructor arguments, nor a property -- and
+// the map's methods and JSON are captured here, before any guest code runs.
+const __wsTargetMap = new WeakMap();
+const __wsBoundMap = new WeakMap();
+const __weakMapGet = Function.prototype.call.bind(WeakMap.prototype.get);
+const __weakMapSet = Function.prototype.call.bind(WeakMap.prototype.set);
+const __jsonStringifyTarget = JSON.stringify;
+const __jsonParseHost = JSON.parse;
+const __wsTargetOf = (carrier) =>
+  carrier !== null && (typeof carrier === "object" || typeof carrier === "function")
+    ? __weakMapGet(__wsTargetMap, carrier) ?? null
+    : null;
+const __setWsTarget = (carrier, target) => {
+  if (target !== null && target !== undefined)
+    __weakMapSet(__wsTargetMap, carrier, target);
+  return carrier;
+};
 globalThis.Response = class Response {
   constructor(body, init = {}) {
     // Streaming/iterable detection runs only for object bodies, so
@@ -330,7 +351,9 @@ globalThis.Response = class Response {
       this.headers.set("content-type", typed.type);
     __adoptHostLength(stream, this);
     this.webSocket = init.webSocket ?? null;
-    this._wsTarget = init.__wsTarget || init._wsTarget || null;
+    // `new Response(body, response)` keeps the response's join target (the
+    // Hono clone shape); nothing in a plain init object can name one.
+    __setWsTarget(this, __wsTargetOf(init));
     this.ok = this.status >= 200 && this.status <= 299;
     this.redirected = false;
     this.type = "default";
@@ -408,9 +431,10 @@ globalThis.Response = class Response {
       this.body === null ? null : this._bodyBytes,
       {
         status: this.status, statusText: this.statusText, headers: this.headers,
-        webSocket: this.webSocket, __wsTarget: this._wsTarget, cf: this.cf,
+        webSocket: this.webSocket, cf: this.cf,
       },
     );
+    __setWsTarget(response, __wsTargetOf(this));
     response.type = this.type;
     return response;
   }
@@ -2251,7 +2275,7 @@ class DurableObjectFacets {
         const req = new Request(input, init);
         const headers = JSON.stringify(req.headers.__celldHeaderList);
         const { body, streamId } = await __subrequestBody(req);
-        const response = JSON.parse(await __facet_fetch(
+        const response = __jsonParseHost(await __facet_fetch(
           loader, className, manager._state._scope, record.owner, name, id,
           propsSc, req.url, req.method, body, headers, streamId));
         const responseBody = response.streamId !== undefined
@@ -2261,11 +2285,10 @@ class DurableObjectFacets {
         // The facet's socket lives in the facet's isolate. The target lets
         // the root return the upgrade, or accept the client end that the
         // wrapper binds to the facet's socket.
-        return __wrapServiceResponse(new Response(responseBody, {
+        return __wrapServiceResponse(__setWsTarget(new Response(responseBody, {
           status: response.status,
           headers: response.headers,
-          __wsTarget: response.wsTarget,
-        }), req.url);
+        }), response.wsTarget), req.url);
       });
     };
     record.stub = new Proxy(target, {
@@ -2855,7 +2878,8 @@ class DurableObjectState {
         "the isolate is near its V8 heap limit, so it refused a " +
         "WebSocket (see CELLD_V8_HEAP_LIMIT_MB)");
     ws._target = { id: ws._id, scope: this._scope };
-    if (ws._peer) ws._peer._target = ws._target;
+    __setWsTarget(ws, ws._target);
+    if (ws._peer) __setWsTarget(ws._peer, ws._peer._target = ws._target);
     ws._hibernatable = true;
     if (ws._peer) ws._peer._hibernatable = true;
     ws._tags = Array.from(tags, String);
@@ -3115,8 +3139,9 @@ const __wrapServiceResponse = (res, url) => {
   // end the host can join to that target, on the same terms as a Durable
   // Object subrequest -- nothing binds until `accept()`, so a response
   // passed straight back out keeps the direct route to the real client.
-  const bound = !res.webSocket && res._wsTarget && res.status === 101
-    ? new WebSocket(undefined, [], res._wsTarget)
+  const carried = __wsTargetOf(res);
+  const bound = !res.webSocket && carried && res.status === 101
+    ? __boundWebSocket(carried)
     : undefined;
   const wrapped = new Response(
     // Buffered bodies re-stream (an empty buffer still yields a
@@ -3128,9 +3153,9 @@ const __wrapServiceResponse = (res, url) => {
         res.statusText || __STATUS_TEXT[res.status] || "",
       headers: res.headers,
       webSocket: res.webSocket || bound,
-      __wsTarget: res._wsTarget,
     },
   );
+  __setWsTarget(wrapped, carried);
   // The constructor copies headers, so mark the copy.
   Object.defineProperty(wrapped.headers, "_immutable", { value: true });
   wrapped.url = url;
@@ -3318,14 +3343,15 @@ __celld.__makeLoader = () => {
           // its IoContext cannot retire and abort the report operation.
           __registerWaitUntil(delivery);
         }
-        const r = JSON.parse(await response);
+        const r = __jsonParseHost(await response);
         const responseBody = r.streamId !== undefined
           ? new CelldHttpBodyStream(r.streamId)
           : r.body !== undefined ? r.body : Uint8Array.from(r.bodyBytes || []);
         return __wrapServiceResponse(
-          new Response(responseBody, { status: r.status, headers: r.headers,
-            // A 101 carries its socket as a join target (denoland/celld#305).
-            __wsTarget: r.wsTarget }),
+          // A 101 carries its socket as a join target (denoland/celld#305).
+          __setWsTarget(
+            new Response(responseBody, { status: r.status, headers: r.headers }),
+            r.wsTarget),
           req.url);
       },
     };
@@ -3652,9 +3678,9 @@ const __makeServiceBinding = __celld.__makeServiceBinding =
         ? r.body
         : Uint8Array.from(r.bodyBytes || []);
     return __finishServiceFetch(
-      new Response(responseBody, {
-        status: r.status, headers: r.headers, __wsTarget: r.wsTarget,
-      }),
+      __setWsTarget(new Response(responseBody, {
+        status: r.status, headers: r.headers,
+      }), r.wsTarget),
       req, redirectState);
   },
   // Workerd's test-visible Fetcher.scheduled(): invoke the target's
@@ -5295,15 +5321,14 @@ class DurableObjectNamespace {
         // so the client end cannot be the peer object itself -- it is a new
         // socket the host joins to the cell's on `accept()`. A caller that
         // returns this response instead of accepting keeps the direct route
-        // `__wsTarget` already describes, and binds nothing.
-        return new Response(body, {
+        // its join target already describes, and binds nothing.
+        return __setWsTarget(new Response(body, {
           status: r.status,
           headers: r.headers,
-          __wsTarget: r.wsTarget,
           webSocket: r.status === 101 && r.wsTarget
-            ? new WebSocket(undefined, [], r.wsTarget)
+            ? __boundWebSocket(r.wsTarget)
             : undefined,
-        });
+        }), r.wsTarget);
     };
     const stub = new Proxy(target, { get: (_target, prop) => {
       if (prop === "then") return undefined;
@@ -5426,8 +5451,10 @@ const __dispatchTo = __celld.__dispatchTo = async (
       const socket = response.webSocket._peer;
       const target = { id: response.webSocket._id, scope };
       response.webSocket._target = target;
+      __setWsTarget(response.webSocket, target);
       if (socket) {
         socket._target = target;
+        __setWsTarget(socket, target);
         if (!socket._hibernatable)
           __ws_accept_regular(socket._id, scope);
         __sockets.set(socket._id, socket);
@@ -10419,16 +10446,14 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
   static READY_STATE_OPEN = 1;
   static READY_STATE_CLOSING = 2;
   static READY_STATE_CLOSED = 3;
-  constructor(id, protocols = [], boundTarget = null) {
+  constructor(id, protocols = []) {
     super();
     const dialed = typeof id === "string";
-    // A socket bound to a Durable Object's socket behaves like a dialed one
-    // in every way that matters here: the host carries its frames, so every
-    // operation goes out through `__ws_*` on this id rather than to a peer
-    // in this heap.
-    const outbound = dialed || boundTarget !== null;
+    // A socket bound to another isolate's socket (`__boundWebSocket`) is made
+    // here as an inbound one and converted there; no constructor argument
+    // can name a target.
+    const outbound = dialed;
     this._outbound = outbound;
-    this._boundTarget = boundTarget;
     this._bound = false;
     this._pendingClose = null;
     this._id = outbound ? __ws_alloc() : Number(id);
@@ -10451,13 +10476,6 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
     this.url = dialed ? id : null;
     this.protocol = "";
     this.extensions = "";
-    if (boundTarget !== null) {
-      // The caller drives this socket itself, exactly as a Worker drives one
-      // it opened. The host pipe is not built until `accept()`, so a
-      // response passed straight back out is left alone.
-      this._polled = true;
-      this._target = boundTarget;
-    }
     if (dialed) {
       // workerd validates the URL in the constructor and throws
       // synchronously; letting the connector reject later would surface a
@@ -10599,11 +10617,12 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
     if (this._outbound && this.readyState === WebSocket.READY_STATE_CONNECTING) {
       // Bind before the pump: the op registers this socket's queue on this
       // thread, so the first `__ws_next` cannot run ahead of it.
-      if (this._boundTarget !== null && !this._bound) {
+      const boundTarget = __weakMapGet(__wsBoundMap, this);
+      if (boundTarget !== undefined && !this._bound) {
         this._bound = true;
         __ws_bind_target(
           this._id,
-          JSON.stringify(this._boundTarget),
+          __jsonStringifyTarget(boundTarget),
           __currentActorScope(),
         );
       }
@@ -10742,6 +10761,25 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
   }
 };
 const __makeSocket = __celld.__makeSocket = (id) => new WebSocket(id);
+// A client end the host joins to another isolate's socket on `accept()` (a
+// Durable Object's, a facet's or a loaded Worker's). It behaves like a dialed
+// socket: the host carries its frames, so every operation goes out through
+// `__ws_*` on its own id. The caller drives it itself, as a Worker drives a
+// socket it opened, and the host pipe is not built until `accept()`, so a
+// response passed straight back out is left alone.
+const __boundWebSocket = (target) => {
+  const socket = new WebSocket(undefined, []);
+  socket._outbound = true;
+  socket._id = __ws_alloc();
+  socket.readyState = WebSocket.READY_STATE_CONNECTING;
+  socket._polled = true;
+  // A flag only ("the host carries this socket"); the target itself stays in
+  // the private maps.
+  socket._target = true;
+  __weakMapSet(__wsBoundMap, socket, target);
+  __setWsTarget(socket, target);
+  return socket;
+};
 const __socketFromRow = __celld.__socketFromRow = (row) => {
   let ws = __sockets.get(Number(row.id));
   if (!ws) {
@@ -10860,8 +10898,6 @@ if (!globalThis.structuredClone) {
       type: data.mimeType,
       lastModified: data.lastModified,
     }),
-    CryptoKey: (data) => __celld.$$makeCryptoKey(
-      data.keyType, data.algorithm, data.extractable, data.usages, data.material),
     DOMException: (data) => {
       const exception = new DOMException(data.message, data.name);
       if (data.stack !== undefined)
@@ -10926,21 +10962,15 @@ if (!globalThis.structuredClone) {
     // later bootstrap script. Register every late type before V8 traverses the
     // graph. The delegate then sees host objects at any depth without a second
     // JavaScript traversal, which follows Deno's structured-clone design.
+    // workerd does not serialize a CryptoKey: structuredClone() and
+    // postMessage() throw DataCloneError with this message, so a key never
+    // leaves its slots through a clone.
     if (typeof CryptoKey === "function")
       defineHostType(CryptoKey.prototype, function() {
-        // Only a key crypto.js made has material; an object that merely
-        // inherits from CryptoKey.prototype is not a key and does not clone
-        // as one.
-        const material = __celld.$$cryptoKeyMaterial(this);
-        if (material === undefined) {
-          throw new DOMException(
-            "CryptoKey could not be cloned.", "DataCloneError");
-        }
-        return {
-          type: "CryptoKey", keyType: this.type,
-          algorithm: this.algorithm, extractable: this.extractable,
-          usages: this.usages, material,
-        };
+        throw new DOMException(
+          'Could not serialize object of type "CryptoKey". This type does ' +
+            "not support serialization.",
+          "DataCloneError");
       });
     for (const constructor of [
       URL, URLSearchParams, Headers, FormData, Request, Response,
@@ -11502,7 +11532,9 @@ __celld.__readResponse = (r) => {
   if (r.type === "error" || r.status === 0)
     return { error: __ERROR_RESPONSE_MESSAGE };
   let workerSocketId = 0;
-  let wsTarget = r._wsTarget || (r.webSocket && r.webSocket._target) || null;
+  // Only a target the harness recorded counts: a guest-set property never
+  // names another isolate's socket.
+  let wsTarget = __wsTargetOf(r) || __wsTargetOf(r.webSocket) || null;
   if (r.status === 101 && r.webSocket && wsTarget === null) {
     const server = r.webSocket._peer;
     if (server && server._accepted) {
@@ -11551,7 +11583,7 @@ __celld.__readResponse = (r) => {
       bodyBytes: new Uint8Array(),
       bodyStreamId,
       headersJson: JSON.stringify(outHeaders),
-      wsTargetJson: JSON.stringify(wsTarget),
+      wsTargetJson: __jsonStringifyTarget(wsTarget),
       workerSocketId,
       declaredLength,
     };
@@ -11562,7 +11594,7 @@ __celld.__readResponse = (r) => {
     bodyBytes: bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes),
     bodyStreamId: 0,
     headersJson: JSON.stringify(Array.from(r.headers)),
-    wsTargetJson: JSON.stringify(wsTarget),
+    wsTargetJson: __jsonStringifyTarget(wsTarget),
     workerSocketId,
   };
 };

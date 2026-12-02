@@ -1,5 +1,5 @@
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
-// Modified by John Henry (johnhenry/celld fork): the sockets of loaded Workers cross the loader fetch (denoland/celld#305).
+// Modified by John Henry (johnhenry/celld fork): the sockets of loaded Workers cross the loader fetch (denoland/celld#305); the caller's claim arrives with the bind request.
 
 //! WebSockets on the ingress: accepting them, proxying them to the owner,
 //! and the tasks that pump each one.
@@ -644,14 +644,20 @@ pub(crate) async fn outbound_websocket_task(
         want_response,
         target,
         facet,
+        loaded,
         reply,
     } = request;
+    // A loaded Worker's own socket, claimed on the caller's JS thread by the
+    // request that made the loader fetch.
+    if let Some(worker) = loaded {
+        return loaded_websocket_pipe(id, worker, pull, reply).await;
+    }
     if let Some(target) = target {
-        if target.tunnel.is_none() && target.scope.is_empty() {
-            // A loaded Worker's own socket, parked for this claim.
-            if let Some(worker) = celld::ws_registry::take_loaded_websocket(target.id) {
-                return loaded_websocket_pipe(id, worker, pull, reply).await;
-            }
+        if target.loaded.is_some() {
+            let _ = reply.send(Err(anyhow::anyhow!(
+                "the loaded Worker's WebSocket is no longer available"
+            )));
+            return Ok(());
         }
         return local_websocket_pipe(app, id, target, pull, reply).await;
     }
