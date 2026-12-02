@@ -57,4 +57,19 @@ nix shell nixpkgs#rustc nixpkgs#cargo nixpkgs#gcc nixpkgs#protobuf \
 `cargo test -p celld local_store` runs the object-store tests. (Upstream's own
 `celld_internal_tests` suites are not in the public repository.)
 
-BUILD_RESULTS_PLACEHOLDER
+### Recipe and timings (16 threads, 12 GB, NixOS, x86_64)
+
+- nixpkgs rustc/cargo 1.97.1, gcc 15.3, glibc 2.42. Needed in the shell beyond
+  rustc/cargo/gcc: **gnumake** (tikv-jemalloc-sys runs `make`) and
+  **libclang** (`LIBCLANG_PATH`, for bindgen). protoc was not needed.
+- Cold release build (empty target dir, crates already downloaded): **4 min 33 s**
+  (`cargo build --release --locked -p celld`); the binary is 66 MB, stripped.
+- Test build (`cargo test -p celld --lib local_store`): 3 min 40 s cold, 40 s warm.
+- `celld --version` prints `celld 0.6.3-cellr.1`; `celld dev --help` works.
+
+### Release binary
+
+The release asset is the build above with `patchelf --set-interpreter
+/lib64/ld-linux-x86-64.so.2 --remove-rpath`, so it does not point into one
+machine's `/nix/store` and runs wherever the stock celld does (any glibc >= 2.39 system). It needs glibc 2.39 (symbol versions up to
+GLIBC_2.39) and libgcc_s. Install it as `celld` on the PATH, or set `CELLD`.
