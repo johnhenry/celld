@@ -1,4 +1,6 @@
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
+// Modified by John Henry (johnhenry/celld fork), 2026: keep SQLite connections for the
+// life of the store instead of one per operation (denoland/celld#330). See FORK.md.
 
 //! The persistent object store for `celld dev`.
 //!
@@ -26,14 +28,68 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fmt;
 use std::path::{Path as FsPath, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 const STORE: &str = "celld development store";
 
+/// How many idle connections the store keeps. Writes are serialized by
+/// SQLite, so more than a few idle connections buy nothing; a burst that needs
+/// more opens extra connections and the surplus is closed on return.
+const MAX_IDLE_CONNECTIONS: usize = 4;
+
 #[derive(Clone, Debug)]
 pub(crate) struct LocalStore {
     database: PathBuf,
+    /// Connections kept for the life of the store (denoland/celld#330). Opening
+    /// and closing one per operation made every close the last close, so SQLite
+    /// checkpointed the WAL, synced the database and deleted `-wal` and `-shm`
+    /// each time, and synced the directory when the next operation recreated
+    /// the WAL. Every connection is configured the same way (WAL,
+    /// `synchronous=FULL`, busy timeout), so durability is unchanged.
+    idle: Arc<Mutex<Vec<Connection>>>,
+    /// Connections opened over the store's lifetime, for tests.
+    opened: Arc<AtomicUsize>,
+}
+
+/// A failure inside one operation: either SQLite's own error, which tells the
+/// store whether the connection is still usable, or one the operation chose.
+enum OperationError {
+    Sqlite(rusqlite::Error),
+    Store(Error),
+}
+
+impl From<rusqlite::Error> for OperationError {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Sqlite(error)
+    }
+}
+
+impl From<Error> for OperationError {
+    fn from(error: Error) -> Self {
+        Self::Store(error)
+    }
+}
+
+/// Whether a SQLite error leaves the connection unusable, so it must be
+/// discarded and reopened instead of being handed to the next operation.
+fn is_fatal(error: &rusqlite::Error) -> bool {
+    use rusqlite::ErrorCode::{
+        CannotOpen, DatabaseCorrupt, DiskFull, NotADatabase, OutOfMemory, ReadOnly, SystemIoFailure,
+    };
+    matches!(
+        error.sqlite_error_code(),
+        Some(
+            DatabaseCorrupt
+                | NotADatabase
+                | SystemIoFailure
+                | CannotOpen
+                | ReadOnly
+                | DiskFull
+                | OutOfMemory
+        )
+    )
 }
 
 #[derive(Debug)]
@@ -56,13 +112,14 @@ struct StoredAttribute {
 impl LocalStore {
     pub(crate) fn open(database: impl AsRef<FsPath>) -> object_store::Result<Self> {
         let database = database.as_ref().to_path_buf();
-        let store = Self { database };
-        let connection = store.connect()?;
-        connection
-            .pragma_update(None, "journal_mode", "WAL")
-            .map_err(db_error)?;
-        connection
-            .execute_batch(
+        let store = Self {
+            database,
+            idle: Arc::new(Mutex::new(Vec::new())),
+            opened: Arc::new(AtomicUsize::new(0)),
+        };
+        store.with_connection(|connection| {
+            connection.pragma_update(None, "journal_mode", "WAL")?;
+            connection.execute_batch(
                 "CREATE TABLE IF NOT EXISTS objects (
                    key TEXT PRIMARY KEY,
                    body BLOB NOT NULL,
@@ -75,49 +132,79 @@ impl LocalStore {
                    next_etag INTEGER NOT NULL
                  );
                  INSERT OR IGNORE INTO store_sequence(singleton, next_etag) VALUES (1, 1);",
-            )
-            .map_err(db_error)?;
+            )?;
+            Ok(())
+        })?;
         Ok(store)
     }
 
     fn connect(&self) -> object_store::Result<Connection> {
         let connection = Connection::open(&self.database).map_err(db_error)?;
         configure_connection(&connection)?;
+        self.opened.fetch_add(1, Ordering::Relaxed);
         Ok(connection)
     }
 
+    /// Run `operation` on a kept connection, opening one only when none is
+    /// idle. The connection goes back for the next operation unless SQLite
+    /// reported a failure that leaves it unusable; then it, and every idle
+    /// connection (they share the file that failed), is dropped and the next
+    /// operation reopens.
+    fn with_connection<T>(
+        &self,
+        operation: impl FnOnce(&mut Connection) -> Result<T, OperationError>,
+    ) -> object_store::Result<T> {
+        let kept = self.idle.lock().unwrap().pop();
+        let mut connection = match kept {
+            Some(connection) => connection,
+            None => self.connect()?,
+        };
+        let result = operation(&mut connection);
+        let fatal = matches!(&result, Err(OperationError::Sqlite(error)) if is_fatal(error));
+        if fatal {
+            self.idle.lock().unwrap().clear();
+        } else {
+            let mut idle = self.idle.lock().unwrap();
+            if idle.len() < MAX_IDLE_CONNECTIONS {
+                idle.push(connection);
+            }
+        }
+        result.map_err(|error| match error {
+            OperationError::Sqlite(error) => db_error(error),
+            OperationError::Store(error) => error,
+        })
+    }
+
     fn read(&self, key: &str) -> object_store::Result<StoredObject> {
-        self.connect()?
-            .query_row(
-                "SELECT key, body, etag, modified_ms, attributes, length(body)
-                 FROM objects WHERE key = ?1",
-                [key],
-                |row| {
-                    Ok(StoredObject {
-                        key: row.get(0)?,
-                        body: row.get(1)?,
-                        size: row.get(5)?,
-                        etag: row.get(2)?,
-                        modified_ms: row.get(3)?,
-                        attributes: row.get(4)?,
-                    })
-                },
-            )
-            .optional()
-            .map_err(db_error)?
-            .ok_or_else(|| not_found(key))
+        self.with_connection(|connection| {
+            Ok(connection
+                .query_row(
+                    "SELECT key, body, etag, modified_ms, attributes, length(body)
+                     FROM objects WHERE key = ?1",
+                    [key],
+                    |row| {
+                        Ok(StoredObject {
+                            key: row.get(0)?,
+                            body: row.get(1)?,
+                            size: row.get(5)?,
+                            etag: row.get(2)?,
+                            modified_ms: row.get(3)?,
+                            attributes: row.get(4)?,
+                        })
+                    },
+                )
+                .optional()?)
+        })?
+        .ok_or_else(|| not_found(key))
     }
 
     fn metadata(&self) -> object_store::Result<Vec<StoredObject>> {
-        let connection = self.connect()?;
-        let mut statement = connection
-            .prepare(
+        self.with_connection(|connection| {
+            let mut statement = connection.prepare(
                 "SELECT key, CAST(X'' AS BLOB), etag, modified_ms, attributes, length(body)
                  FROM objects ORDER BY key",
-            )
-            .map_err(db_error)?;
-        let rows = statement
-            .query_map([], |row| {
+            )?;
+            let rows = statement.query_map([], |row| {
                 Ok(StoredObject {
                     key: row.get(0)?,
                     body: row.get(1)?,
@@ -126,9 +213,9 @@ impl LocalStore {
                     modified_ms: row.get(3)?,
                     attributes: row.get(4)?,
                 })
-            })
-            .map_err(db_error)?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(db_error)
+            })?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        })
     }
 
     fn put_sync(
@@ -139,37 +226,34 @@ impl LocalStore {
     ) -> object_store::Result<PutResult> {
         let attributes = encode_attributes(&options.attributes)?;
         let modified_ms = crate::asyncrt::wall_ms();
-        let mut connection = self.connect()?;
-        let transaction = connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(db_error)?;
-        let current = transaction
-            .query_row("SELECT etag FROM objects WHERE key = ?1", [&key], |row| {
-                row.get::<_, i64>(0)
-            })
-            .optional()
-            .map_err(db_error)?;
-        match options.mode {
-            PutMode::Overwrite => {}
-            PutMode::Create if current.is_some() => return Err(already_exists(&key)),
-            PutMode::Create => {}
-            PutMode::Update(version) => {
-                let current = current.map(|etag| etag.to_string());
-                if current.as_deref().is_none() || version.e_tag.as_deref() != current.as_deref() {
-                    return Err(precondition(&key));
+        self.with_connection(|connection| {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let current = transaction
+                .query_row("SELECT etag FROM objects WHERE key = ?1", [&key], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .optional()?;
+            match options.mode {
+                PutMode::Overwrite => {}
+                PutMode::Create if current.is_some() => return Err(already_exists(&key).into()),
+                PutMode::Create => {}
+                PutMode::Update(version) => {
+                    let current = current.map(|etag| etag.to_string());
+                    if current.as_deref().is_none()
+                        || version.e_tag.as_deref() != current.as_deref()
+                    {
+                        return Err(precondition(&key).into());
+                    }
                 }
             }
-        }
-        let etag = transaction
-            .query_row(
+            let etag = transaction.query_row(
                 "UPDATE store_sequence SET next_etag = next_etag + 1
                  WHERE singleton = 1 RETURNING next_etag - 1",
                 [],
                 |row| row.get::<_, i64>(0),
-            )
-            .map_err(db_error)?;
-        transaction
-            .execute(
+            )?;
+            transaction.execute(
                 "INSERT INTO objects(key, body, etag, modified_ms, attributes)
                  VALUES (?1, ?2, ?3, ?4, ?5)
                  ON CONFLICT(key) DO UPDATE SET
@@ -178,12 +262,12 @@ impl LocalStore {
                    modified_ms = excluded.modified_ms,
                    attributes = excluded.attributes",
                 params![key, body.as_ref(), etag, modified_ms, attributes],
-            )
-            .map_err(db_error)?;
-        transaction.commit().map_err(db_error)?;
-        Ok(PutResult {
-            e_tag: Some(etag.to_string()),
-            version: None,
+            )?;
+            transaction.commit()?;
+            Ok(PutResult {
+                e_tag: Some(etag.to_string()),
+                version: None,
+            })
         })
     }
 
@@ -284,11 +368,10 @@ impl ObjectStore for LocalStore {
         let store = self.clone();
         let key = location.to_string();
         crate::asyncrt::blocking(move || {
-            store
-                .connect()?
-                .execute("DELETE FROM objects WHERE key = ?1", [key])
-                .map_err(db_error)?;
-            Ok(())
+            store.with_connection(|connection| {
+                connection.execute("DELETE FROM objects WHERE key = ?1", [&key])?;
+                Ok(())
+            })
         })
         .await
         .map_err(db_error)?
@@ -580,7 +663,11 @@ mod tests {
 
     fn put(store: &LocalStore, key: &str, body: &str) -> PutResult {
         store
-            .put_sync(key.to_string(), Bytes::from(body.to_string()), PutOptions::default())
+            .put_sync(
+                key.to_string(),
+                Bytes::from(body.to_string()),
+                PutOptions::default(),
+            )
             .unwrap()
     }
 
@@ -673,5 +760,126 @@ mod tests {
         put(&second, "b", "from-second");
         assert_eq!(second.read("a").unwrap().body, b"from-first");
         assert_eq!(first.read("b").unwrap().body, b"from-second");
+    }
+
+    fn opened(store: &LocalStore) -> usize {
+        store.opened.load(Ordering::Relaxed)
+    }
+
+    #[test]
+    fn operations_reuse_one_connection() {
+        let (_directory, store) = store();
+        let after_open = opened(&store);
+        assert_eq!(after_open, 1, "open() should need one connection");
+        for index in 0..50 {
+            put(&store, &format!("k{index}"), "v");
+            store.read(&format!("k{index}")).unwrap();
+        }
+        store.metadata().unwrap();
+        assert_eq!(
+            opened(&store),
+            after_open,
+            "operations reopened the database"
+        );
+    }
+
+    #[test]
+    fn kept_connections_are_configured_for_durability() {
+        let (_directory, store) = store();
+        let (synchronous, journal, timeout): (i64, String, i64) = store
+            .with_connection(|connection| {
+                Ok((
+                    connection.query_row("PRAGMA synchronous", [], |row| row.get(0))?,
+                    connection.query_row("PRAGMA journal_mode", [], |row| row.get(0))?,
+                    connection.query_row("PRAGMA busy_timeout", [], |row| row.get(0))?,
+                ))
+            })
+            .unwrap();
+        assert_eq!(synchronous, 2, "synchronous must stay FULL");
+        assert_eq!(journal, "wal");
+        assert_eq!(timeout, 30_000);
+    }
+
+    #[test]
+    fn a_failed_conditional_write_keeps_the_connection() {
+        let (_directory, store) = store();
+        put(&store, "a", "one");
+        let before = opened(&store);
+        let create = PutOptions {
+            mode: PutMode::Create,
+            ..PutOptions::default()
+        };
+        assert!(store
+            .put_sync("a".into(), Bytes::from("x"), create)
+            .is_err());
+        put(&store, "b", "two");
+        assert_eq!(opened(&store), before);
+        assert_eq!(
+            store.read("a").unwrap().body,
+            b"one",
+            "the failed write rolled back"
+        );
+    }
+
+    fn fatal_failure(code: i32) -> OperationError {
+        rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(code), None).into()
+    }
+
+    #[test]
+    fn a_fatal_error_drops_the_connections_and_the_next_operation_reopens() {
+        let (_directory, store) = store();
+        put(&store, "a", "one");
+        let before = opened(&store);
+        for code in [
+            rusqlite::ffi::SQLITE_IOERR,
+            rusqlite::ffi::SQLITE_CORRUPT,
+            rusqlite::ffi::SQLITE_NOTADB,
+            rusqlite::ffi::SQLITE_READONLY,
+        ] {
+            let result: object_store::Result<()> =
+                store.with_connection(|_| Err(fatal_failure(code)));
+            assert!(result.is_err());
+            assert!(
+                store.idle.lock().unwrap().is_empty(),
+                "code {code} kept a connection"
+            );
+            // The store recovers: the next operation opens a fresh connection.
+            put(&store, "b", "two");
+            assert_eq!(store.read("a").unwrap().body, b"one");
+        }
+        assert!(opened(&store) >= before + 4);
+    }
+
+    #[test]
+    fn busy_and_constraint_errors_are_not_fatal() {
+        let (_directory, store) = store();
+        let before = opened(&store);
+        for code in [rusqlite::ffi::SQLITE_BUSY, rusqlite::ffi::SQLITE_CONSTRAINT] {
+            let result: object_store::Result<()> =
+                store.with_connection(|_| Err(fatal_failure(code)));
+            assert!(result.is_err());
+        }
+        put(&store, "a", "one");
+        assert_eq!(opened(&store), before);
+    }
+
+    #[test]
+    fn a_burst_does_not_keep_more_than_the_idle_limit() {
+        let (_directory, store) = store();
+        let threads: Vec<_> = (0..16)
+            .map(|thread| {
+                let store = store.clone();
+                std::thread::spawn(move || {
+                    for index in 0..10 {
+                        put(&store, &format!("k{thread}-{index}"), "v");
+                    }
+                })
+            })
+            .collect();
+        for handle in threads {
+            handle.join().unwrap();
+        }
+        assert!(store.idle.lock().unwrap().len() <= MAX_IDLE_CONNECTIONS);
+        assert_eq!(store.metadata().unwrap().len(), 160);
     }
 }
