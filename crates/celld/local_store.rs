@@ -1044,7 +1044,7 @@ mod tests {
     fn listing_plan_uses_the_covering_index() {
         let (_directory, store) = store();
         put_sized(&store, "a/1", 1000);
-        let plan_of = |bounded: bool, args: &dyn rusqlite::Params| -> Vec<String> {
+        fn plan_of<P: rusqlite::Params>(store: &LocalStore, bounded: bool, args: P) -> Vec<String> {
             let sql = format!("EXPLAIN QUERY PLAN {}", listing_sql(bounded));
             store
                 .with_connection(|connection| {
@@ -1053,8 +1053,8 @@ mod tests {
                     Ok(rows.collect::<Result<Vec<_>, _>>()?)
                 })
                 .unwrap()
-        };
-        let plan = plan_of(true, &params!["a/", b"a0".as_slice()]);
+        }
+        let plan = plan_of(&store, true, params!["a/", b"a0".as_slice()]);
         assert!(
             plan.iter().any(|step| step.contains("SEARCH") && step.contains("objects_listing")),
             "the listing must seek the covering index: {plan:?}"
@@ -1063,7 +1063,7 @@ mod tests {
             plan.iter().any(|step| step.contains("key<?")),
             "the listing must bound the scan above by the prefix: {plan:?}"
         );
-        let plan = plan_of(false, &params![""]);
+        let plan = plan_of(&store, false, params![""]);
         assert!(
             plan.iter().any(|step| step.contains("objects_listing")),
             "the empty-prefix listing must use the covering index: {plan:?}"
