@@ -882,4 +882,81 @@ mod tests {
         assert!(store.idle.lock().unwrap().len() <= MAX_IDLE_CONNECTIONS);
         assert_eq!(store.metadata().unwrap().len(), 160);
     }
+
+    fn block_on<T>(future: impl std::future::Future<Output = T>) -> T {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(future)
+    }
+
+    fn put_sized(store: &LocalStore, key: &str, len: usize) {
+        store
+            .put_sync(key.to_string(), Bytes::from(vec![b'x'; len]), PutOptions::default())
+            .unwrap();
+    }
+
+    /// denoland/celld#328: a LIST read every row, and the listed columns sit
+    /// behind the body's overflow pages, so each one read the whole file. A
+    /// covering index answers it without the bodies.
+    #[test]
+    fn the_covering_listing_index_exists() {
+        let (_directory, store) = store();
+        let found: i64 = store
+            .with_connection(|connection| {
+                Ok(connection.query_row(
+                    "SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name = 'objects_listing'",
+                    [],
+                    |row| row.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(found, 1);
+    }
+
+    #[test]
+    fn a_prefixed_list_returns_only_its_prefix_with_sizes() {
+        let (_directory, store) = store();
+        put_sized(&store, "a/1", 100_000);
+        put_sized(&store, "a/2", 200_000);
+        put_sized(&store, "ab/1", 10);
+        put_sized(&store, "b/1", 300_000);
+        put_sized(&store, "\u{e9}/1", 50_000);
+        let listed = block_on(async {
+            use futures_util::TryStreamExt as _;
+            store
+                .list(Some(&Path::from("a")))
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap()
+        });
+        let keys: Vec<String> = listed.iter().map(|meta| meta.location.to_string()).collect();
+        assert_eq!(keys, ["a/1", "a/2"]);
+        assert_eq!(listed.iter().map(|meta| meta.size).collect::<Vec<_>>(), [100_000, 200_000]);
+        let everything = block_on(async {
+            use futures_util::TryStreamExt as _;
+            store.list(None).try_collect::<Vec<_>>().await.unwrap()
+        });
+        assert_eq!(everything.len(), 5);
+    }
+
+    #[test]
+    fn a_paginated_list_honours_prefix_delimiter_and_offset() {
+        let (_directory, store) = store();
+        for key in ["p/a/1", "p/a/2", "p/b", "p/c/1", "q/x"] {
+            put_sized(&store, key, 5);
+        }
+        let page = block_on(store.list_paginated(
+            Some("p/"),
+            PaginatedListOptions {
+                delimiter: Some("/".into()),
+                ..PaginatedListOptions::default()
+            },
+        ))
+        .unwrap();
+        let prefixes: Vec<String> = page.result.common_prefixes.iter().map(|p| p.to_string()).collect();
+        let objects: Vec<String> = page.result.objects.iter().map(|o| o.location.to_string()).collect();
+        assert_eq!(prefixes, ["p/a", "p/c"]);
+        assert_eq!(objects, ["p/b"]);
+    }
 }
