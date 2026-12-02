@@ -1,0 +1,48 @@
+// Modified by John Henry (johnhenry/celld fork), 2026. Apache-2.0.
+// A handler that exhausts the JS heap fails that request and the node keeps
+// serving (fork patch: heap-exhaustion termination). celld 0.6.3 exited with SIGTRAP or hung for minutes.
+import test, { before, after } from "node:test";
+import assert from "node:assert/strict";
+import { boot, request, sleep } from "./lib.mjs";
+
+let node;
+before(async () => { node = await boot("heap"); });
+after(async () => { await node?.stop(); });
+
+const alive = async (label) => {
+  assert.equal(node.exited, null, `${label}: celld exited ${JSON.stringify(node.exited)}\n${node.log().slice(-1500)}`);
+  const r = await request(node.port, { path: "/ok" });
+  assert.equal(r.status, 200, label);
+  assert.equal(r.body.toString(), "ok");
+};
+
+test("a 24 MiB upload then a 24 MiB array and copy: the node stays up", async () => {
+  const up = await request(node.port, { method: "POST", path: "/up", headers: { "content-type": "application/octet-stream" }, body: Buffer.alloc(24 * 1024 * 1024, 1) });
+  assert.ok(up.status === 200 || up.status >= 500, `upload answered ${up.status}`);
+  for (let i = 0; i < 3; i++) {
+    const big = await request(node.port, { path: "/big" });
+    assert.ok(big.status === 200 || big.status >= 500, `big answered ${big.status}`);
+  }
+  await alive("after the upload and the big copy");
+});
+
+test("a handler that exhausts the heap fails with 500 and the node keeps serving", async () => {
+  const t0 = Date.now();
+  const r = await request(node.port, { path: "/exhaust" });
+  assert.equal(r.status, 500, `exhaust answered ${r.status} after ${Date.now() - t0} ms`);
+  assert.ok(Date.now() - t0 < 60_000, `took ${Date.now() - t0} ms`);
+  await alive("after /exhaust");
+  // and it recovers: ordinary requests keep working after the isolate drained
+  for (let i = 0; i < 5; i++) { await alive(`recovery ${i}`); await sleep(200); }
+});
+
+test("retained heap past the limit fails the requests that need more, then recovers", async () => {
+  let failed = 0;
+  for (let i = 0; i < 12; i++) { const r = await request(node.port, { path: "/leak" }); if (r.status >= 500) failed++; }
+  assert.ok(failed > 0, "the isolate never hit its limit");
+  assert.equal(node.exited, null, node.log().slice(-1500));
+  await request(node.port, { path: "/release" });
+  let ok = false;
+  for (let i = 0; i < 30 && !ok; i++) { const r = await request(node.port, { path: "/ok" }); ok = r.status === 200; if (!ok) await sleep(500); }
+  assert.ok(ok, "the isolate did not serve again after its heap drained");
+});
