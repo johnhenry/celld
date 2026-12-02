@@ -567,3 +567,111 @@ fn precondition(path: &str) -> Error {
         source: Box::new(std::io::Error::other("the ETag does not match")),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn store() -> (tempfile::TempDir, LocalStore) {
+        let directory = tempfile::tempdir().unwrap();
+        let store = LocalStore::open(directory.path().join("objects.sqlite3")).unwrap();
+        (directory, store)
+    }
+
+    fn put(store: &LocalStore, key: &str, body: &str) -> PutResult {
+        store
+            .put_sync(key.to_string(), Bytes::from(body.to_string()), PutOptions::default())
+            .unwrap()
+    }
+
+    /// denoland/celld#330: with every operation opening and closing its own
+    /// connection, each close was the last close, so SQLite checkpointed the
+    /// WAL and deleted `-wal` and `-shm`. A store that keeps a connection
+    /// leaves them in place between operations.
+    #[test]
+    fn wal_files_stay_between_operations() {
+        let (directory, store) = store();
+        let wal = directory.path().join("objects.sqlite3-wal");
+        put(&store, "a", "1");
+        assert!(wal.exists(), "the WAL was deleted after a put");
+        store.read("a").unwrap();
+        assert!(wal.exists(), "the WAL was deleted after a read");
+    }
+
+    #[test]
+    fn put_and_read_round_trip() {
+        let (_directory, store) = store();
+        put(&store, "a", "one");
+        assert_eq!(store.read("a").unwrap().body, b"one");
+        assert!(store.read("missing").is_err());
+    }
+
+    #[test]
+    fn conditional_writes_keep_their_semantics() {
+        let (_directory, store) = store();
+        let first = put(&store, "a", "one");
+        let create = PutOptions {
+            mode: PutMode::Create,
+            ..PutOptions::default()
+        };
+        assert!(store
+            .put_sync("a".into(), Bytes::from("x"), create)
+            .is_err());
+        let stale = PutOptions {
+            mode: PutMode::Update(object_store::UpdateVersion {
+                e_tag: Some("999".into()),
+                version: None,
+            }),
+            ..PutOptions::default()
+        };
+        assert!(store.put_sync("a".into(), Bytes::from("x"), stale).is_err());
+        let current = PutOptions {
+            mode: PutMode::Update(object_store::UpdateVersion {
+                e_tag: first.e_tag,
+                version: None,
+            }),
+            ..PutOptions::default()
+        };
+        store
+            .put_sync("a".into(), Bytes::from("two"), current)
+            .unwrap();
+        assert_eq!(store.read("a").unwrap().body, b"two");
+    }
+
+    #[test]
+    fn concurrent_puts_get_unique_etags() {
+        let (_directory, store) = store();
+        let threads: Vec<_> = (0..8)
+            .map(|thread| {
+                let store = store.clone();
+                std::thread::spawn(move || {
+                    (0..25)
+                        .map(|index| {
+                            put(&store, &format!("k{thread}-{index}"), "v")
+                                .e_tag
+                                .unwrap()
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        let mut etags: Vec<String> = threads
+            .into_iter()
+            .flat_map(|handle| handle.join().unwrap())
+            .collect();
+        etags.sort();
+        etags.dedup();
+        assert_eq!(etags.len(), 200);
+        assert_eq!(store.metadata().unwrap().len(), 200);
+    }
+
+    #[test]
+    fn two_stores_on_one_file_see_each_other() {
+        let (directory, first) = store();
+        let second = LocalStore::open(directory.path().join("objects.sqlite3")).unwrap();
+        put(&first, "a", "from-first");
+        put(&second, "b", "from-second");
+        assert_eq!(second.read("a").unwrap().body, b"from-first");
+        assert_eq!(first.read("b").unwrap().body, b"from-second");
+    }
+}
