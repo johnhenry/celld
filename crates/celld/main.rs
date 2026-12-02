@@ -5675,3 +5675,55 @@ fn forwarder_response_stream(
 mod durability_lifecycle_private {
     include!(env!("CELLD_CONFORMANCE_MAIN_DURABILITY_TESTS"));
 }
+
+#[cfg(test)]
+mod response_label_tests {
+    use super::*;
+
+    fn content_type(reply: &HttpReply) -> &str {
+        reply
+            .headers()
+            .get("content-type")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("")
+    }
+
+    /// fork patch: plain-text error type: a plain-text error was labelled `application/json`, so a
+    /// JSON client failed to parse "invalid abort scope".
+    #[test]
+    fn plain_text_errors_are_labelled_text_plain() {
+        for message in ["request body too large", "invalid abort scope", "stale route", "no cell runtime"] {
+            let reply = response(StatusCode::BAD_REQUEST, message);
+            assert!(
+                content_type(&reply).starts_with("text/plain"),
+                "{message:?} was labelled {:?}",
+                content_type(&reply)
+            );
+        }
+    }
+
+    #[test]
+    fn json_bodies_stay_application_json() {
+        for body in [
+            "{\"ok\":true}",
+            "{\"error\":\"not_found\"}",
+            r#"{"rebalance_paused":false}"#,
+            "[1,2,3]",
+        ] {
+            let reply = response(StatusCode::OK, body);
+            assert_eq!(content_type(&reply), "application/json", "{body}");
+        }
+    }
+
+    #[test]
+    fn text_that_only_starts_like_json_is_text() {
+        let reply = response(StatusCode::BAD_REQUEST, "{ not json");
+        assert!(content_type(&reply).starts_with("text/plain"));
+    }
+
+    #[test]
+    fn an_empty_body_is_not_labelled_json() {
+        let reply = response(StatusCode::NO_CONTENT, Bytes::new());
+        assert!(!content_type(&reply).contains("json"));
+    }
+}
