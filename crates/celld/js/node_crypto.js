@@ -1,4 +1,4 @@
-// Modified by John Henry (johnhenry/celld fork), 2026: keys are built and read through crypto.js's internal key factory and KeyObject.export() refuses a non-extractable key (fork patch: Web Crypto key checks). See FORK.md.
+// Modified by John Henry (johnhenry/celld fork), 2026: keys are built and read through crypto.js's internal key factory and KeyObject.export() refuses a non-extractable key (fork patch: Web Crypto key checks). Key objects read a key's type and extractability from its internal slots, key bytes reach the host as typed arrays through built-ins captured at bootstrap, toCryptoKey() keeps a non-extractable key non-extractable, and an Hmac keeps its key out of reach (fork patch: Web Crypto robustness). See FORK.md.
 // Portions adapted from Cello (github.com/ryuzcorp/cello) commits 703b088 and 90a436e, Copyright Ryuz Corp, Apache-2.0.
 // node:crypto for celld -- a port of Workerd's implementation at commit
 // 191a27f941300dd8956f2afeb66c10a651108c0b. Copyright (c) 2017-2022
@@ -29,6 +29,13 @@
 (() => {
   "use strict";
   const Buffer = globalThis.Buffer; // lazy global; forces node_buffer
+  // This module is lazy: it can first load after guest code has replaced
+  // globals. Everything that touches key bytes or a key's slots uses the
+  // built-ins crypto.js captured at bootstrap (`$$cryptoInternals`) and reads
+  // the slots through `$$cryptoKeySlots`, never a key's own properties.
+  const cryptoInternals = __celld.$$cryptoInternals;
+  const keySlots = (key) => __celld.$$cryptoKeySlots(key);
+  const isCryptoKey = (key) => keySlots(key) !== undefined;
   const kMaxLength = 2147483647;
 
   // ---- errors / validators (Workerd's internal_errors.ts subset) -----------
@@ -316,14 +323,20 @@
       return new HashHandle(this.alg, xofLen, this.chunks);
     }
   }
+  // An Hmac's key, by handle. Not a property of the handle: the handle is
+  // reachable through the Hmac's symbol-keyed slot, and the key may be a
+  // non-extractable CryptoKey's.
+  const hmacKeys = new cryptoInternals.WeakMap();
   class HmacHandle {
     constructor(algorithm, key) {
       const info = digestInfo(algorithm);
       if (!info) throw new Error("Digest method not supported");
       this.info = info;
       // key: bytes, or a CryptoKey (from a KeyObject or WebCrypto).
-      this.key = copyU8(
-        key instanceof CryptoKey ? __celld.$$cryptoKeyMaterial(key).bytes : key);
+      const slots = keySlots(key);
+      cryptoInternals.weakMapSet(hmacKeys, this, slots !== undefined
+        ? cryptoInternals.copyBytes(slots.material.bytes)
+        : copyU8(key));
       this.chunks = [];
     }
     update(data) {
@@ -333,7 +346,9 @@
       return 1;
     }
     digest() {
-      const sig = $$hmacSign(this.info[0], this.key, concatU8(this.chunks));
+      const sig = $$hmacSign(
+        this.info[0], cryptoInternals.weakMapGet(hmacKeys, this),
+        concatU8(this.chunks));
       this.chunks = null;
       if (!sig) throw new Error("HMAC digest failed");
       return sig;
@@ -424,9 +439,10 @@
       if (key.type !== "secret")
         throw ERR_CRYPTO_INVALID_KEY_OBJECT_TYPE(key.type, "secret");
       this[kHandle] = new HmacHandle(hmac, key[kHandle]);
-    } else if (key instanceof CryptoKey) {
-      if (key.type !== "secret")
-        throw ERR_CRYPTO_INVALID_KEY_OBJECT_TYPE(key.type, "secret");
+    } else if (isCryptoKey(key)) {
+      const type = keySlots(key).type;
+      if (type !== "secret")
+        throw ERR_CRYPTO_INVALID_KEY_OBJECT_TYPE(type, "secret");
       this[kHandle] = new HmacHandle(hmac, key);
     } else if (
       typeof key !== "string" &&
@@ -481,21 +497,26 @@
 
   const keyEquals = (a, b) => {
     if (a === b) return true;
-    if (!a.extractable || !b.extractable) return false;
-    const ab = __celld.$$cryptoKeyMaterial(a)?.bytes;
-    const bb = __celld.$$cryptoKeyMaterial(b)?.bytes;
-    if (!ab || !bb || ab.byteLength !== bb.byteLength) return false;
+    const left = keySlots(a), right = keySlots(b);
+    if (!left?.extractable || !right?.extractable) return false;
+    const ab = left.material.bytes;
+    const bb = right.material.bytes;
+    if (!ab || !bb) return false;
+    const length = cryptoInternals.byteLength(ab);
+    if (length !== cryptoInternals.byteLength(bb)) return false;
     let diff = 0;
-    for (let i = 0; i < ab.byteLength; i++) diff |= ab[i] ^ bb[i];
+    for (let i = 0; i < length; i++) diff |= ab[i] ^ bb[i];
     return diff === 0;
   };
+  // A key's bytes, as its slots hold them. Callers hand them to a host op or
+  // to the guest only after checking the key may be exported.
   const keyMaterial = (key) => {
-    const bytes = __celld.$$cryptoKeyMaterial(key)?.bytes;
+    const bytes = keySlots(key)?.material.bytes;
     if (!bytes) {
       throw new Error(
         "key material is not exportable through node:crypto yet");
     }
-    return asU8(bytes);
+    return bytes;
   };
 
   // The ciphers celld can seal a PKCS#8 export under. Node reaches every
@@ -546,9 +567,10 @@
       throw new Error("Illegal constructor");
     }
     static from(key) {
-      if (!(key instanceof CryptoKey))
+      const slots = keySlots(key);
+      if (slots === undefined)
         throw ERR_INVALID_ARG_TYPE("key", "CryptoKey", key);
-      switch (key.type) {
+      switch (slots.type) {
         case "secret":
           return Reflect.construct(function () {
             this[kHandle] = key;
@@ -567,8 +589,10 @@
       validateObject(options, "options");
       validateExportOptions(options, this.type);
       // workerd refuses to export a non-extractable key through node:crypto
-      // too (Node itself allows it, with the DEP0204 warning).
-      if (!this[kHandle].extractable) {
+      // too (Node itself allows it, with the DEP0204 warning). The slots
+      // decide, not the key's properties.
+      const slots = keySlots(this[kHandle]);
+      if (!slots?.extractable) {
         throw new TypeError("Unable to export non-extractable key");
       }
       const bytes = keyMaterial(this[kHandle]);
@@ -580,17 +604,14 @@
         };
       }
       if (options.format === "jwk") {
-        return keyOp("asym-key-export", {
-          der: Array.from(bytes),
-          visibility: this.type,
-        }).jwk;
+        return keyOp(
+          "asym-key-export", { visibility: slots.type }, "der", bytes).jwk;
       }
       // Asymmetric: the host re-encodes into the requested structure. Node's
       // shapes -- a pem export is a string, a der export a Buffer.
       if (this.type !== "secret") {
         const out = keyOp("asym-key-reencode", {
-          der: Array.from(bytes),
-          visibility: this.type,
+          visibility: slots.type,
           format: options.format,
           type: options.type,
           // A passphrase makes this an encrypted PKCS#8 export, and the
@@ -600,7 +621,7 @@
             asU8(typeof options.passphrase === "string"
               ? Buffer.from(options.passphrase)
               : options.passphrase)),
-        });
+        }, "der", bytes);
         return out.pem !== undefined ? out.pem : Buffer.from(out.der);
       }
       return Buffer.from(bytes);
@@ -609,7 +630,7 @@
       if (this === otherKeyObject ||
           this[kHandle] === otherKeyObject[kHandle]) return true;
       if (this.type !== otherKeyObject.type) return false;
-      if (!(otherKeyObject[kHandle] instanceof CryptoKey)) {
+      if (!isCryptoKey(otherKeyObject[kHandle])) {
         throw ERR_INVALID_ARG_TYPE(
           "otherKeyObject", "KeyObject", otherKeyObject);
       }
@@ -625,9 +646,12 @@
   // The host normalizes every accepted input to one DER -- PKCS#8 for
   // private keys, SPKI for public -- and reports the type and details beside
   // it. Everything below reads that one shape.
-  const keyOp = (operation, input) => {
+  // Key bytes ride beside the JSON as typed arrays (`name0`/`view0`, ...),
+  // through crypto.js's captured JSON and host op.
+  const keyOp = (operation, input, name0, view0, name1, view1) => {
     try {
-      return JSON.parse(__crypto_operation(operation, JSON.stringify(input)));
+      return cryptoInternals.operation(
+        operation, input, name0, view0, name1, view1);
     } catch (error) {
       // The host namespaces every throw with "crypto: ". node:crypto callers
       // match on Node's own message text -- `throws(fn, { message })` compares
@@ -636,7 +660,8 @@
         String(error?.message ?? error).replace(/^crypto: /, ""));
     }
   };
-  const asymmetricMaterial = (key) => __celld.$$cryptoKeyMaterial(key) ?? {};
+  const asymmetricMaterial = (key) =>
+    keySlots(key)?.material ?? { __proto__: null };
   // The generation op does not carry a curve yet, so it always generates
   // P-256. Keep that limitation separate from imported-key conversion, which
   // accepts every curve that the shared Web Crypto implementation parses.
@@ -677,11 +702,9 @@
   };
 
   function asymmetricKeyObject(result, visibility) {
-    const material = {
-      bytes: Uint8Array.from(result.der),
-      keyType: result.keyType,
-      details: result.details,
-    };
+    const material = cryptoInternals.material(
+      cryptoInternals.bytesFromArray(result.der), result.keyType,
+      result.details);
     // The same builder Web Crypto's own importKey uses, so a key that
     // arrives through node:crypto reports what the same key reports after
     // crypto.subtle.importKey(). There is no request dictionary here, so
@@ -738,11 +761,13 @@
         throw new DOMException(
           `Invalid ${this.type} key usages`, "SyntaxError");
       }
+      // A key made from a non-extractable one stays non-extractable,
+      // whatever the caller asks for.
       return __celld.$$makeCryptoKey(
         this.type,
         __celld.$$keyAlgorithm(
           requestedName, algorithm, material.keyType, material.details),
-        extractable,
+        !!extractable && keySlots(this[kHandle])?.extractable === true,
         requestedUsages,
         material,
       );
@@ -756,7 +781,7 @@
   }
   class SecretKeyObject extends KeyObject {
     get symmetricKeySize() {
-      return keyMaterial(this[kHandle]).byteLength;
+      return cryptoInternals.byteLength(keyMaterial(this[kHandle]));
     }
     get type() { return "secret"; }
     [kInspect](depth, options) {
@@ -780,7 +805,7 @@
     const bytes = copyU8(
       typeof key === "string" ? Buffer.from(key, encoding) : key);
     const handle = __celld.$$makeCryptoKey(
-      "secret", { name: "secret" }, true, [], { bytes });
+      "secret", { name: "secret" }, true, [], cryptoInternals.material(bytes));
     return KeyObject.from(handle);
   }
 
@@ -861,14 +886,13 @@
   }
   function createPublicKey(key) {
     // Node also derives the public half of a private key it is handed.
-    if (isKeyObject(key) || key instanceof CryptoKey) {
-      if (key.type !== "private")
+    if (isKeyObject(key) || isCryptoKey(key)) {
+      const handle = isCryptoKey(key) ? key : key[kHandle];
+      if (keySlots(handle)?.type !== "private")
         throw ERR_INVALID_ARG_TYPE("key", "PrivateKeyObject", key);
-      const handle = key instanceof CryptoKey ? key : key[kHandle];
       return asymmetricKeyObject(
-        keyOp("asym-key-public-from-private", {
-          der: Array.from(asU8(asymmetricMaterial(handle).bytes)),
-        }),
+        keyOp("asym-key-public-from-private", {},
+          "der", asymmetricMaterial(handle).bytes),
         "public",
       );
     }
@@ -1032,7 +1056,7 @@
   function signingKey(key, want, name) {
     const object = isKeyObject(key)
       ? key
-      : (key instanceof CryptoKey ? KeyObject.from(key) : createPrivateKey(key));
+      : (isCryptoKey(key) ? KeyObject.from(key) : createPrivateKey(key));
     if (object.type !== want) {
       throw ERR_CRYPTO_INVALID_KEY_OBJECT_TYPE(object.type, want);
     }
@@ -1062,17 +1086,17 @@
     const material = signingKey(key, "private", "key");
     const hash = signHash(algorithm, material.keyType);
     const input = Array.from(asU8(data));
-    const der = Array.from(asU8(material.bytes));
+    const der = material.bytes;
     switch (material.keyType) {
       case "ed25519":
         return Buffer.from(
-          keyOp("ed25519-sign", { key: der, data: input }).bytes);
+          keyOp("ed25519-sign", { data: input }, "key", der).bytes);
       case "rsa":
         return Buffer.from(
-          keyOp("rsa-pkcs1-sign", { key: der, data: input, hash }).bytes);
+          keyOp("rsa-pkcs1-sign", { data: input, hash }, "key", der).bytes);
       case "ec":
         return Buffer.from(
-          keyOp("ec-sign-der", { key: der, data: input, hash }).bytes);
+          keyOp("ec-sign-der", { data: input, hash }, "key", der).bytes);
       default:
         throw ERR_METHOD_NOT_IMPLEMENTED(`sign with ${material.keyType}`);
     }
@@ -1086,19 +1110,20 @@
     );
     const hash = signHash(algorithm, material.keyType);
     const input = Array.from(asU8(data));
-    const der = Array.from(asU8(material.bytes));
+    const der = material.bytes;
     const sig = Array.from(asU8(signature));
     switch (material.keyType) {
       case "ed25519":
-        return keyOp("ed25519-verify", { key: der, data: input, signature: sig }).ok;
+        return keyOp(
+          "ed25519-verify", { data: input, signature: sig }, "key", der).ok;
       case "rsa":
         return keyOp(
-          "rsa-pkcs1-verify", { key: der, data: input, signature: sig, hash }).ok;
+          "rsa-pkcs1-verify", { data: input, signature: sig, hash },
+          "key", der).ok;
       case "ec":
         return keyOp(
-          "ec-verify-der", {
-            key: der, data: input, signature: sig, hash,
-          }).ok;
+          "ec-verify-der", { data: input, signature: sig, hash },
+          "key", der).ok;
       default:
         throw ERR_METHOD_NOT_IMPLEMENTED(`verify with ${material.keyType}`);
     }

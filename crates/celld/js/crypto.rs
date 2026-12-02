@@ -1,5 +1,5 @@
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
-// Modified by John Henry (johnhenry/celld fork), 2026: RSA-PSS verification takes the caller's saltLength (fork patch: Web Crypto key checks). See FORK.md.
+// Modified by John Henry (johnhenry/celld fork), 2026: RSA-PSS verification takes the caller's saltLength (fork patch: Web Crypto key checks); a signer that cannot sign answers an error instead of panicking, and key bytes reach the op as typed arrays (fork patch: Web Crypto robustness). See FORK.md.
 // Portions adapted from Cello (github.com/ryuzcorp/cello) commit 703b088, Copyright Ryuz Corp, Apache-2.0.
 
 //! Web Crypto and node:crypto: the key formats and the primitives.
@@ -626,6 +626,20 @@ fn key_from_jwk(jwk: &serde_json::Value, want_private: bool) -> Result<Vec<u8>> 
     }
 }
 
+/// The RSA-PSS salt length. `crypto.js` sends a non-negative integer no
+/// larger than an `int`; anything else is refused here too rather than read
+/// as zero.
+fn pss_salt_len(args: &serde_json::Value) -> Result<usize> {
+    match args.get("saltLength") {
+        None | Some(serde_json::Value::Null) => Ok(0),
+        Some(value) => value
+            .as_u64()
+            .filter(|salt| *salt <= i32::MAX as u64)
+            .map(|salt| salt as usize)
+            .ok_or_else(|| anyhow!("invalid RSA-PSS saltLength")),
+    }
+}
+
 fn crypto_operation(operation: &str, args: &serde_json::Value) -> Result<serde_json::Value> {
     match operation {
         "hmac-sign" => {
@@ -700,7 +714,12 @@ fn crypto_operation(operation: &str, args: &serde_json::Value) -> Result<serde_j
             let data = crypto_bytes(args, "data")?;
             let key = ed25519_dalek::SigningKey::from_pkcs8_der(&key)
                 .map_err(|_| anyhow!("invalid Ed25519 PKCS#8 key"))?;
-            Ok(serde_json::json!({ "bytes": key.sign(&data).to_bytes().to_vec() }))
+            // `try_sign`, never `sign`: the infallible form panics on a
+            // signer error, and a panic here aborts the whole process.
+            let signature = key
+                .try_sign(&data)
+                .map_err(|_| anyhow!("Ed25519 signing failed"))?;
+            Ok(serde_json::json!({ "bytes": signature.to_bytes().to_vec() }))
         }
         "p256-sign" => {
             use p256::ecdsa::signature::Signer;
@@ -709,7 +728,9 @@ fn crypto_operation(operation: &str, args: &serde_json::Value) -> Result<serde_j
             let data = crypto_bytes(args, "data")?;
             let key = p256::ecdsa::SigningKey::from_pkcs8_der(&key)
                 .map_err(|_| anyhow!("invalid P-256 PKCS#8 key"))?;
-            let signature: p256::ecdsa::Signature = key.sign(&data);
+            let signature: p256::ecdsa::Signature = key
+                .try_sign(&data)
+                .map_err(|_| anyhow!("ECDSA signing failed"))?;
             Ok(serde_json::json!({ "bytes": signature.to_bytes().to_vec() }))
         }
         // JWT verification is the reason these exist: RS256 and ES256 are what
@@ -872,10 +893,7 @@ fn crypto_operation(operation: &str, args: &serde_json::Value) -> Result<serde_j
             use rsa::signature::SignatureEncoding;
             let key = crypto_bytes(args, "key")?;
             let data = crypto_bytes(args, "data")?;
-            let salt_len = args
-                .get("saltLength")
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(0) as usize;
+            let salt_len = pss_salt_len(args)?;
             let hash = args
                 .get("hash")
                 .and_then(serde_json::Value::as_str)
@@ -884,8 +902,14 @@ fn crypto_operation(operation: &str, args: &serde_json::Value) -> Result<serde_j
                 .map_err(|_| anyhow!("invalid RSA private key"))?;
             macro_rules! sign {
                 ($hash:ty) => {
+                    // A salt longer than the key can hold is an error the
+                    // caller gets back (workerd's message); `sign_with_rng`
+                    // would panic on it and take the process down.
                     rsa::pss::SigningKey::<$hash>::new_with_salt_len(key, salt_len)
-                        .sign_with_rng(&mut rand::rngs::OsRng, &data)
+                        .try_sign_with_rng(&mut rand::rngs::OsRng, &data)
+                        .map_err(|_| {
+                            anyhow!("key too small for signing with given digest and salt length")
+                        })?
                         .to_vec()
                 };
             }
@@ -908,10 +932,7 @@ fn crypto_operation(operation: &str, args: &serde_json::Value) -> Result<serde_j
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("SHA-256")
                 .to_string();
-            let salt_len = args
-                .get("saltLength")
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(0) as usize;
+            let salt_len = pss_salt_len(args)?;
             let key = rsa::RsaPublicKey::from_public_key_der(&key)
                 .map_err(|_| anyhow!("invalid RSA SPKI key"))?;
             macro_rules! verify {
@@ -1447,7 +1468,7 @@ pub(super) fn op_crypto_operation(
     // then ran against it. Every field lookup missed, so the caller was told
     // its key bytes were invalid when the real fault was the argument object
     // itself. Name the argument instead.
-    let input: serde_json::Value =
+    let mut input: serde_json::Value =
         match serde_json::from_str(&args.get(1).to_rust_string_lossy(scope)) {
             Ok(input) => input,
             Err(error) => {
@@ -1457,6 +1478,23 @@ pub(super) fn op_crypto_operation(
                 )
             }
         };
+    // Key material arrives beside the JSON, as `(name, typed array)` pairs
+    // read straight out of the views here, so it never passes through
+    // `JSON.stringify` or an array built in JS.
+    let mut index = 2;
+    while index + 1 < args.length() {
+        let name = args.get(index).to_rust_string_lossy(scope);
+        let Some(bytes) = view_bytes(args.get(index + 1)) else {
+            return loader_throw(scope, &format!("crypto: {name} is not a typed array"));
+        };
+        match input.as_object_mut() {
+            Some(fields) => {
+                fields.insert(name, serde_json::Value::from(bytes));
+            }
+            None => return loader_throw(scope, "crypto: the argument is not an object"),
+        }
+        index += 2;
+    }
     match crypto_operation(&operation, &input) {
         Ok(value) => {
             let json = value.to_string();
@@ -1666,12 +1704,17 @@ fn pbkdf2_kdf<D: EagerDigest>(
 /// the length check from the KDF instead of asserting it in a doc comment
 /// keeps the ops correct whatever JS does, which matters because the ops are
 /// own properties of the user's `globalThis` and only non-enumerable.
-fn hkdf_kdf<D: EagerDigest>(
+fn hkdf_kdf<D: EagerDigest + hmac::digest::OutputSizeUser>(
     ikm: &[u8],
     salt: &[u8],
     info: &[u8],
     length: usize,
 ) -> Option<Vec<u8>> {
+    // RFC 5869 caps the output at 255 blocks; refuse a longer request before
+    // allocating it rather than after.
+    if length > 255 * <D as hmac::digest::OutputSizeUser>::output_size() {
+        return None;
+    }
     let mut out = vec![0u8; length];
     D::hkdf_into(ikm, salt, info, &mut out)?;
     Some(out)
@@ -2018,4 +2061,96 @@ pub(super) fn op_webcrypto_aes_decrypt(
     rv: v8::ReturnValue<v8::Value>,
 ) {
     op_webcrypto_aes(scope, args, rv, false);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::crypto_operation;
+
+    fn generate(kind: serde_json::Value) -> serde_json::Value {
+        crypto_operation("asym-key-generate", &kind).expect("generate")
+    }
+
+    #[test]
+    fn rsa_pss_sign_with_an_oversized_salt_is_an_error() {
+        let pair = generate(serde_json::json!({ "type": "rsa", "modulusLength": 1024 }));
+        for salt in [0u64, 62] {
+            let signed = crypto_operation(
+                "rsa-pss-sign",
+                &serde_json::json!({
+                    "key": pair["privateDer"], "data": [1, 2, 3],
+                    "hash": "SHA-256", "saltLength": salt,
+                }),
+            );
+            assert!(signed.is_ok(), "salt {salt}: {signed:?}");
+        }
+        // emLen - hLen - 2 = 128 - 32 - 2 = 94 is the largest salt a
+        // 1024-bit key can carry with SHA-256.
+        for salt in [95u64, 1000, i32::MAX as u64] {
+            let signed = crypto_operation(
+                "rsa-pss-sign",
+                &serde_json::json!({
+                    "key": pair["privateDer"], "data": [1, 2, 3],
+                    "hash": "SHA-512", "saltLength": salt,
+                }),
+            );
+            let error = signed.expect_err("an oversized salt must not sign");
+            assert_eq!(
+                error.to_string(),
+                "key too small for signing with given digest and salt length"
+            );
+        }
+        // Verification with an oversized salt is a mismatch, not a panic.
+        let verified = crypto_operation(
+            "rsa-pss-verify",
+            &serde_json::json!({
+                "key": pair["publicDer"], "data": [1], "signature": vec![0u8; 128],
+                "hash": "SHA-256", "saltLength": 100000,
+            }),
+        )
+        .expect("verify answers");
+        assert_eq!(verified["ok"], false);
+    }
+
+    #[test]
+    fn rsa_pss_refuses_a_salt_that_is_not_a_small_integer() {
+        let pair = generate(serde_json::json!({ "type": "rsa", "modulusLength": 1024 }));
+        for salt in [
+            serde_json::json!(-1),
+            serde_json::json!(1.5),
+            serde_json::json!(1u64 << 40),
+        ] {
+            assert!(crypto_operation(
+                "rsa-pss-sign",
+                &serde_json::json!({
+                    "key": pair["privateDer"], "data": [1], "hash": "SHA-256", "saltLength": salt,
+                }),
+            )
+            .is_err());
+        }
+    }
+
+    #[test]
+    fn hkdf_refuses_an_oversized_length_before_allocating() {
+        // 255 * 32 is the RFC 5869 ceiling for SHA-256.
+        assert!(super::hkdf_kdf::<sha2::Sha256>(b"k", b"", b"", 255 * 32).is_some());
+        assert!(super::hkdf_kdf::<sha2::Sha256>(b"k", b"", b"", 255 * 32 + 1).is_none());
+        assert!(super::hkdf_kdf::<sha2::Sha256>(b"k", b"", b"", usize::MAX).is_none());
+    }
+
+    #[test]
+    fn signers_answer_errors_for_bad_keys() {
+        for operation in [
+            "ed25519-sign",
+            "p256-sign",
+            "rsa-pkcs1-sign",
+            "rsa-pss-sign",
+        ] {
+            let answer = crypto_operation(
+                operation,
+                &serde_json::json!({ "key": [48, 0], "data": [1], "saltLength": 0 }),
+            );
+            assert!(answer.is_err(), "{operation}");
+        }
+    }
 }

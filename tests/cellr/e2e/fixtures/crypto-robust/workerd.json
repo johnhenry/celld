@@ -1,0 +1,243 @@
+{
+ "clone": {
+  "key": {
+   "message": "Could not serialize object of type \"CryptoKey\". This type does not support serialization.",
+   "name": "DataCloneError",
+   "ok": false
+  },
+  "nested": {
+   "message": "Could not serialize object of type \"CryptoKey\". This type does not support serialization.",
+   "name": "DataCloneError",
+   "ok": false
+  }
+ },
+ "invocation": {
+  "construct": {
+   "message": "Illegal constructor",
+   "name": "TypeError",
+   "ok": false
+  },
+  "deriveKeyFakeThis": "threw TypeError: Illegal invocation: function called with incorrect `this` reference. See https://developers.cloudflare.com/workers/observability/errors/#illegal-invocation-errors for details.",
+  "digestFakeThis": "threw TypeError: Illegal invocation: function called with incorrect `this` reference. See https://developers.cloudflare.com/workers/observability/errors/#illegal-invocation-errors for details.",
+  "digestProtoThis": "threw TypeError: Illegal invocation: function called with incorrect `this` reference. See https://developers.cloudflare.com/workers/observability/errors/#illegal-invocation-errors for details.",
+  "importKeyFakeThis": "threw TypeError: Illegal invocation: function called with incorrect `this` reference. See https://developers.cloudflare.com/workers/observability/errors/#illegal-invocation-errors for details.",
+  "missingAlgorithm": "promise",
+  "signFakeThis": "threw TypeError: Illegal invocation: function called with incorrect `this` reference. See https://developers.cloudflare.com/workers/observability/errors/#illegal-invocation-errors for details.",
+  "stillWorks": {
+   "ok": true,
+   "v": 32
+  },
+  "timingSafeEqualFakeThis": "threw TypeError: Illegal invocation: function called with incorrect `this` reference. See https://developers.cloudflare.com/workers/observability/errors/#illegal-invocation-errors for details.",
+  "wrongUsage": "promise"
+ },
+ "keyobject": {
+  "exportRefused": true,
+  "hmacDigestMatches": true,
+  "hmacHoldsKey": false,
+  "toCryptoKeyExports": false
+ },
+ "limits": {
+  "ecdhHuge": {
+   "message": "Value out of range. Must be between -2147483648 and 2147483647 (inclusive).",
+   "name": "TypeError",
+   "ok": false
+  },
+  "hkdfHuge": {
+   "message": "Value out of range. Must be between -2147483648 and 2147483647 (inclusive).",
+   "name": "TypeError",
+   "ok": false
+  },
+  "hkdfOverRfc": {
+   "message": "HKDF deriveBits failed.",
+   "name": "OperationError",
+   "ok": false
+  },
+  "hmacGenerateHuge": {
+   "message": "Value out of range. Must be between -2147483648 and 2147483647 (inclusive).",
+   "name": "TypeError",
+   "ok": false
+  },
+  "oaepBadCiphertext": {
+   "message": "RSA-OAEP failed encrypt/decrypt.",
+   "name": "OperationError",
+   "ok": false
+  },
+  "oaepLongCiphertext": {
+   "message": "RSA-OAEP failed encrypt/decrypt: Invalid RSA signature..",
+   "name": "OperationError",
+   "ok": false
+  },
+  "oaepShortCiphertext": {
+   "message": "RSA-OAEP failed encrypt/decrypt: Invalid RSA signature..",
+   "name": "OperationError",
+   "ok": false
+  },
+  "oaepTooLong": {
+   "message": "RSA-OAEP failed encrypt/decrypt.",
+   "name": "OperationError",
+   "ok": false
+  },
+  "pbkdf2Huge": {
+   "message": "Value out of range. Must be between -2147483648 and 2147483647 (inclusive).",
+   "name": "TypeError",
+   "ok": false
+  },
+  "pbkdf2Iterations": {
+   "message": "Value out of range. Must be between -2147483648 and 2147483647 (inclusive).",
+   "name": "TypeError",
+   "ok": false
+  }
+ },
+ "pss": {
+  "sign -1": {
+   "message": "SaltLength for RSA-PSS must be non-negative (provided -1).",
+   "name": "DataError",
+   "ok": false
+  },
+  "sign 0": {
+   "length": 256,
+   "ok": true
+  },
+  "sign 1.5": {
+   "length": 256,
+   "ok": true
+  },
+  "sign 1000": {
+   "message": "key too small for signing with given digest and salt length",
+   "name": "OperationError",
+   "ok": false
+  },
+  "sign 100000": {
+   "message": "key too small for signing with given digest and salt length",
+   "name": "OperationError",
+   "ok": false
+  },
+  "sign 2147483648": {
+   "message": "Value out of range. Must be between -2147483648 and 2147483647 (inclusive).",
+   "name": "TypeError",
+   "ok": false
+  },
+  "sign 222": {
+   "length": 256,
+   "ok": true
+  },
+  "sign 223": {
+   "message": "key too small for signing with given digest and salt length",
+   "name": "OperationError",
+   "ok": false
+  },
+  "sign 224": {
+   "message": "key too small for signing with given digest and salt length",
+   "name": "OperationError",
+   "ok": false
+  },
+  "sign 32": {
+   "length": 256,
+   "ok": true
+  },
+  "sign 4294967296": {
+   "message": "Value out of range. Must be between -2147483648 and 2147483647 (inclusive).",
+   "name": "TypeError",
+   "ok": false
+  },
+  "sign Infinity": {
+   "length": 256,
+   "ok": true
+  },
+  "sign NaN": {
+   "length": 256,
+   "ok": true
+  },
+  "sign x": {
+   "length": 256,
+   "ok": true
+  },
+  "verify garbage -1": {
+   "message": "SaltLength for RSA-PSS must be non-negative (provided -1).",
+   "name": "DataError",
+   "ok": false
+  },
+  "verify garbage 0": {
+   "ok": true,
+   "v": false
+  },
+  "verify garbage 1.5": {
+   "ok": true,
+   "v": false
+  },
+  "verify garbage 1000": {
+   "ok": true,
+   "v": false
+  },
+  "verify garbage 100000": {
+   "ok": true,
+   "v": false
+  },
+  "verify garbage 2147483648": {
+   "message": "Value out of range. Must be between -2147483648 and 2147483647 (inclusive).",
+   "name": "TypeError",
+   "ok": false
+  },
+  "verify garbage 222": {
+   "ok": true,
+   "v": false
+  },
+  "verify garbage 223": {
+   "ok": true,
+   "v": false
+  },
+  "verify garbage 224": {
+   "ok": true,
+   "v": false
+  },
+  "verify garbage 32": {
+   "ok": true,
+   "v": false
+  },
+  "verify garbage 4294967296": {
+   "message": "Value out of range. Must be between -2147483648 and 2147483647 (inclusive).",
+   "name": "TypeError",
+   "ok": false
+  },
+  "verify garbage Infinity": {
+   "ok": true,
+   "v": false
+  },
+  "verify garbage NaN": {
+   "ok": true,
+   "v": false
+  },
+  "verify garbage x": {
+   "ok": true,
+   "v": false
+  },
+  "verify own 0": {
+   "ok": true,
+   "v": true
+  },
+  "verify own 1.5": {
+   "ok": true,
+   "v": true
+  },
+  "verify own 222": {
+   "ok": true,
+   "v": true
+  },
+  "verify own 32": {
+   "ok": true,
+   "v": true
+  },
+  "verify own Infinity": {
+   "ok": true,
+   "v": true
+  },
+  "verify own NaN": {
+   "ok": true,
+   "v": true
+  },
+  "verify own x": {
+   "ok": true,
+   "v": true
+  }
+ }
+}

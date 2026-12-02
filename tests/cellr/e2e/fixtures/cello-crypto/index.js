@@ -2,7 +2,7 @@
 // scripts/workerd-diff/corpus/crypto/index.js, Copyright Ryuz Corp, Apache-2.0.
 // Modified by John Henry (johnhenry/celld fork), 2026: run as a celld e2e
 // fixture (tests/cellr/e2e/cello-crypto.test.mjs); the material probe reads
-// celld's property name. See FORK.md.
+// celld's property name; /isolation-strict expects a key not to clone. See FORK.md.
 //
 // Web Crypto conformance fixture: key-usage enforcement (Cello #197), argument
 // validation (Cello #198), and AES-GCM IV/tag ranges (Cello #199), plus the
@@ -329,16 +329,17 @@ export default {
       } catch (error) {
         push = `${error.name}: ${error.message}`;
       }
-      const clone = structuredClone(
-        await crypto.subtle.importKey("raw", utf8("s"), { name: "HMAC", hash: "SHA-256" }, false, ["verify"]));
+      // A key does not clone (workerd throws DataCloneError), so its slots
+      // never leave through a copy.
+      const clone = await attempt(async () => structuredClone(
+        await crypto.subtle.importKey("raw", utf8("s"), { name: "HMAC", hash: "SHA-256" }, false, ["verify"])));
       out.mutation = {
         before, after, same: before === after, reported: key.algorithm.hash.name,
       };
       out.mutateThrew = mutate !== "ok";
       out.pushThrew = push !== "ok";
       out.usernameAfterPush = key.usages;
-      out.cloneUsages = clone.usages;
-      out.cloneSign = await attempt(() => crypto.subtle.sign("HMAC", clone, utf8("m")));
+      out.clone = clone;
       out.algorithmFrozen = Object.isFrozen(key.algorithm) && Object.isFrozen(key.algorithm.hash);
       out.usagesFrozen = Object.isFrozen(key.usages);
       const descriptor = Object.getOwnPropertyDescriptor(key, "algorithm");

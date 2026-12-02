@@ -1,5 +1,5 @@
 // Modified by John Henry (johnhenry/celld fork): a loaded Worker's 101 carries its webSocket target to the caller (denoland/celld#305); join targets live in a harness-private map, never in guest-visible properties or constructor arguments.
-// Modified by John Henry (johnhenry/celld fork), 2026: a FixedLengthStream response body implies Content-Length (fork patch: streamed Content-Length); a CryptoKey clones through crypto.js's internal key factory (fork patch: Web Crypto key checks). See FORK.md.
+// Modified by John Henry (johnhenry/celld fork), 2026: a FixedLengthStream response body implies Content-Length (fork patch: streamed Content-Length); structuredClone() refuses a CryptoKey with DataCloneError, as workerd does (fork patch: Web Crypto key checks). See FORK.md.
 // The DO object model and the Cloudflare-compatible runtime surface, run
 // once per isolate by `js.rs::install_harness` after the Web-API prelude.
 // Lived as a 4,000-line raw string inside js.rs until 2026-07-29; it is a
@@ -10857,8 +10857,6 @@ if (!globalThis.structuredClone) {
       type: data.mimeType,
       lastModified: data.lastModified,
     }),
-    CryptoKey: (data) => __celld.$$makeCryptoKey(
-      data.keyType, data.algorithm, data.extractable, data.usages, data.material),
     DOMException: (data) => {
       const exception = new DOMException(data.message, data.name);
       if (data.stack !== undefined)
@@ -10923,21 +10921,15 @@ if (!globalThis.structuredClone) {
     // later bootstrap script. Register every late type before V8 traverses the
     // graph. The delegate then sees host objects at any depth without a second
     // JavaScript traversal, which follows Deno's structured-clone design.
+    // workerd does not serialize a CryptoKey: structuredClone() and
+    // postMessage() throw DataCloneError with this message, so a key never
+    // leaves its slots through a clone.
     if (typeof CryptoKey === "function")
       defineHostType(CryptoKey.prototype, function() {
-        // Only a key crypto.js made has material; an object that merely
-        // inherits from CryptoKey.prototype is not a key and does not clone
-        // as one.
-        const material = __celld.$$cryptoKeyMaterial(this);
-        if (material === undefined) {
-          throw new DOMException(
-            "CryptoKey could not be cloned.", "DataCloneError");
-        }
-        return {
-          type: "CryptoKey", keyType: this.type,
-          algorithm: this.algorithm, extractable: this.extractable,
-          usages: this.usages, material,
-        };
+        throw new DOMException(
+          'Could not serialize object of type "CryptoKey". This type does ' +
+            "not support serialization.",
+          "DataCloneError");
       });
     for (const constructor of [
       URL, URLSearchParams, Headers, FormData, Request, Response,
