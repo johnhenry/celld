@@ -26,6 +26,21 @@ test("a 24 MiB upload then a 24 MiB array and copy: the node stays up", async ()
   await alive("after the upload and the big copy");
 });
 
+// The limit is soft: a handler that needs more than it for a moment finishes, as on celld 0.6.3 (the first near-limit
+// call condemns and extends); only one that goes past the extension is ended. Ending it at the first call failed ordinary
+// requests of a Worker whose resident heap sits near the limit.
+test("a handler that needs about 1.5x the limit for a moment finishes with 200, and the node keeps serving", async () => {
+  for (let i = 0; i < 3; i++) {
+    const r = await request(node.port, { path: "/burst" });
+    assert.equal(r.status, 200, `burst ${i} answered ${r.status}: ${r.body.toString().slice(0, 200)}`);
+    assert.equal(JSON.parse(r.body.toString()).parts, 24);
+    let ok = false;
+    for (let j = 0; j < 30 && !ok; j++) { const o = await request(node.port, { path: "/ok" }); ok = o.status === 200; if (!ok) await sleep(300); }
+    assert.ok(ok, `the isolate did not serve again after burst ${i}`);
+  }
+  await alive("after the bursts");
+});
+
 test("a handler that exhausts the heap fails with 500 and the node keeps serving", async () => {
   const t0 = Date.now();
   const r = await request(node.port, { path: "/exhaust" });
@@ -37,9 +52,10 @@ test("a handler that exhausts the heap fails with 500 and the node keeps serving
 });
 
 test("retained heap past the limit fails the requests that need more, then recovers", async () => {
+  // 20 MiB a call: past the soft limit (128 MiB) the isolate is condemned and still serves; past the hard one (twice that) a call is ended.
   let failed = 0;
-  for (let i = 0; i < 12; i++) { const r = await request(node.port, { path: "/leak" }); if (r.status >= 500) failed++; }
-  assert.ok(failed > 0, "the isolate never hit its limit");
+  for (let i = 0; i < 20; i++) { const r = await request(node.port, { path: "/leak" }); if (r.status >= 500) failed++; }
+  assert.ok(failed > 0, "the isolate never hit its hard limit");
   assert.equal(node.exited, null, node.log().slice(-1500));
   await request(node.port, { path: "/release" });
   let ok = false;

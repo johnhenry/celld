@@ -2864,15 +2864,40 @@ extern "C" fn near_heap_limit(
     // SAFETY: `data` points into the Arc stored in the isolate slot. Worker::drop
     // removes this callback before the isolate (and its slots) are destroyed.
     let state = unsafe { &*(data as *const HeapLimitState) };
-    state.excessively_exceeded.store(true, Ordering::Relaxed);
-    // End the handler that is allocating. Without this the extension below
-    // only postpones the limit: a handler that keeps allocating hit the
+    let was_condemned = state.excessively_exceeded.swap(true, Ordering::Relaxed);
+    // The limit is soft, the extension below is hard (fork patch: heap-exhaustion
+    // termination). The FIRST call for a condemnation (the limit is still the
+    // original one: `recover_heap` and `Drop` put it back) only condemns and
+    // extends, as celld 0.6.3 does: a handler that needs more than the limit
+    // for a moment (a large body read whole, a big JSON parse) finishes, and
+    // the isolate serves again once its heap drains. A call that comes while
+    // the limit is already extended means the handler went past the extension
+    // too: it is ended. Without that a handler that kept allocating hit the
     // callback again and again, each time getting a little more room, and ran
-    // until its CPU or handler budget ended it, minutes later, with every
-    // other request on the isolate stuck behind it (fork patch: heap-exhaustion termination). The
-    // termination is recorded the way the CPU watchdog records its own, so the
-    // request fails with a 500 that names the cause, and the isolate serves
-    // again once `recover_heap` sees its heap drain.
+    // until its CPU or handler budget ended it, minutes later, with every other
+    // request on the isolate stuck behind it. (Ending it on the first call
+    // failed ordinary requests of a Worker whose resident heap sits near the
+    // limit.) The termination is recorded the way the CPU watchdog records its
+    // own, so the request fails with a 500 that names the cause.
+    // The condemnation flag is set here and cleared only by `recover_heap`, in
+    // the same step that puts the original limit back: already set means the
+    // limit is already extended.
+    let hard = was_condemned;
+    if !hard {
+        // V8 fatally aborts the process if a near-limit callback does not extend
+        // the limit. This reserve lets JS observe condemnation and unwind.
+        //
+        // The extension must also cover one allocation as large as the limit
+        // itself: flattening a 128 MiB cons string asks V8 for a single 128 MiB
+        // block, and V8 re-invokes this callback across last-resort GC rounds
+        // only unreliably (under parallel load it often stops after one round
+        // and aborts the process). Doubling the original limit makes the first
+        // invocation sufficient on its own; `recover_heap` and `Drop` still
+        // restore the original limit, so nothing else changes.
+        return current_heap_limit
+            .saturating_add(V8_HEAP_EMERGENCY_BYTES)
+            .max(state.limit.saturating_mul(2));
+    }
     if let Some((handle, runtime_state)) = state.terminator.get() {
         if let Ok(mut termination) = runtime_state.termination.try_lock() {
             if termination.is_none() {
@@ -2885,19 +2910,13 @@ extern "C" fn near_heap_limit(
         }
         handle.terminate_execution();
     }
-    // V8 fatally aborts the process if a near-limit callback does not extend
-    // the limit. This reserve lets JS observe condemnation and unwind.
-    //
-    // The extension must also cover one allocation as large as the limit
-    // itself: flattening a 128 MiB cons string asks V8 for a single 128 MiB
-    // block, and V8 re-invokes this callback across last-resort GC rounds
-    // only unreliably (under parallel load it often stops after one round
-    // and aborts the process). Doubling the original limit makes the first
-    // invocation sufficient on its own; `recover_heap` and `Drop` still
-    // restore the original limit, so nothing else changes.
+    // The terminated handler still has to unwind, and the allocation that
+    // brought us here still has to succeed: give it room for one more
+    // allocation as large as the limit (see above), not just the emergency
+    // reserve.
     current_heap_limit
         .saturating_add(V8_HEAP_EMERGENCY_BYTES)
-        .max(state.limit.saturating_mul(2))
+        .max(current_heap_limit.saturating_add(state.limit))
 }
 
 /// Live heap use, as a share of `limit`.

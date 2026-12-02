@@ -14,6 +14,13 @@ export default {
       const b = a.slice();
       return new Response(b);
     }
+    if (p === "/burst") {   // a moment over the limit: about 1.5x the 128 MiB heap is live at once, then it is all garbage
+      const parts = [];
+      for (let i = 0; i < 24; i++) parts.push(new Array(1_000_000).fill(i + 0.5));   // 24 arrays of 8 MB (unboxed doubles)
+      let sum = 0;
+      for (const a of parts) sum += a[a.length - 1];
+      return Response.json({ parts: parts.length, sum });
+    }
     if (p === "/exhaust") {   // allocate until the heap limit
       const hold = [];
       for (;;) hold.push(new Array(250_000).fill(hold.length));
