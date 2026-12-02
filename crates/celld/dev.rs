@@ -1,5 +1,5 @@
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
-// Modified by John Henry (johnhenry/celld fork): `celld dev --state DIR` / CELLD_DEV_STATE with a marker-guarded --clean (denoland/celld#302).
+// Modified by John Henry (johnhenry/celld fork): `celld dev --state DIR` / CELLD_DEV_STATE with a marker-guarded --clean (denoland/celld#302); adoption checks for a real store, and --clean refuses a symlinked state directory.
 // Portions adapted from Cello (github.com/ryuzcorp/cello) commit 694395b, Copyright Ryuz Corp, Apache-2.0.
 
 //! The local application stack behind `celld dev`.
@@ -131,6 +131,24 @@ impl DevState {
     /// an error.
     #[allow(clippy::disallowed_methods)] // Local development state is an operator-owned host path.
     fn discard(&self) -> anyhow::Result<bool> {
+        // A state directory that is a symbolic link is refused, default or
+        // explicit: deleting the link would report the state discarded while
+        // the data stays where the link points, and following it would
+        // delete a directory whose location no suffix or marker check on the
+        // link's own path describes.
+        if let Ok(metadata) = std::fs::symlink_metadata(&self.path) {
+            if metadata.file_type().is_symlink() {
+                let target = std::fs::read_link(&self.path)
+                    .map(|target| target.display().to_string())
+                    .unwrap_or_else(|_| "an unreadable target".to_string());
+                anyhow::bail!(
+                    "refusing to discard {}, which is a symbolic link to {target}; \
+                     --clean does not delete through a link (delete the directory it points to, \
+                     or pass that directory as --state)",
+                    self.path.display()
+                );
+            }
+        }
         // A project-relative state directory proves itself by suffix. An
         // explicit `--state` directory is arbitrary, so only the marker
         // that `prepare_state` writes proves celld created it: `--clean`
@@ -633,12 +651,15 @@ fn prepare_state(state: &DevState) -> anyhow::Result<()> {
     // proceeds; any other read error propagates. A directory that already
     // holds a `celld dev` store (`objects.sqlite3`, for example a
     // `.celld/dev` moved out of a project) is celld's own and is adopted, as
-    // is an empty one. Project-relative state proves itself by suffix. The
-    // check runs before anything is created, so a refusal leaves no marker
-    // behind.
+    // is an empty one. The store must be a real one, opened read-only and
+    // checked for the store's tables: a file that only has the name (a
+    // `touch`) would otherwise get the directory marked, and a later
+    // `--clean` would delete everything in it. Project-relative state proves
+    // itself by suffix. The check runs before anything is created, so a
+    // refusal leaves no marker behind.
     if !state.is_project_state()
         && !state.marker().exists()
-        && !state.path.join("objects.sqlite3").exists()
+        && !crate::local_store::is_store(&state.path.join("objects.sqlite3"))
     {
         match std::fs::read_dir(&state.path) {
             Ok(mut entries) => {
@@ -1289,6 +1310,59 @@ mod dev_tests {
         assert!(!missing.discard().unwrap());
     }
 
+    /// A file that is only named like a store does not make a foreign
+    /// directory celld's: an empty `objects.sqlite3` (a `touch`) or one that
+    /// is not a `celld dev` database is refused, so no marker is planted and
+    /// `--clean` cannot delete the directory later.
+    #[test]
+    fn a_file_named_like_a_store_is_not_adopted() {
+        for contents in [&b""[..], &b"old\n"[..]] {
+            let foreign = tempfile::tempdir().unwrap();
+            std::fs::write(foreign.path().join("precious.txt"), "keep\n").unwrap();
+            std::fs::write(foreign.path().join("objects.sqlite3"), contents).unwrap();
+            let state = DevState::for_state(foreign.path().to_path_buf());
+            let error = prepare_state(&state).expect_err("a fake store is not adopted");
+            assert!(format!("{error:?}").contains("refusing to adopt"), "{error:?}");
+            assert!(!state.marker().exists());
+            assert!(state.discard().is_err());
+            assert!(foreign.path().join("precious.txt").exists());
+            assert!(foreign.path().join("objects.sqlite3").exists());
+        }
+    }
+
+    /// `--clean` on a state directory that is a symbolic link is refused,
+    /// explicit or default, and leaves the link and the data behind it: it
+    /// never reports the state discarded while the data stays.
+    #[test]
+    fn discard_refuses_a_symlinked_state_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("target");
+        let link = root.path().join("link");
+        let explicit = DevState::for_state(target.clone());
+        prepare_state(&explicit).unwrap();
+        std::fs::write(target.join("data"), "x").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let through_link = DevState::for_state(link.clone());
+        prepare_state(&through_link).unwrap();
+        let error = through_link.discard().expect_err("a symlinked state is refused");
+        assert!(format!("{error:?}").contains("symbolic link"), "{error:?}");
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert!(target.join("data").exists());
+
+        let project = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        std::fs::write(elsewhere.path().join("data"), "x").unwrap();
+        std::fs::create_dir_all(project.path().join(".celld")).unwrap();
+        std::os::unix::fs::symlink(elsewhere.path(), project.path().join(".celld/dev")).unwrap();
+        let default = DevState::for_project(project.path());
+        assert!(default.discard().is_err());
+        assert!(elsewhere.path().join("data").exists());
+
+        let dangling = root.path().join("dangling");
+        std::os::unix::fs::symlink(root.path().join("gone"), &dangling).unwrap();
+        assert!(DevState::for_state(dangling).discard().is_err());
+    }
+
     /// The default project state is unchanged: a directory from an older
     /// celld is used as it is and gets no marker file; a directory that
     /// already holds a `celld dev` store is adopted as an explicit state.
@@ -1304,7 +1378,7 @@ mod dev_tests {
         assert!(state.discard().unwrap());
 
         let moved = tempfile::tempdir().unwrap();
-        std::fs::write(moved.path().join("objects.sqlite3"), "old\n").unwrap();
+        drop(crate::local_store::LocalStore::open(moved.path().join("objects.sqlite3")).unwrap());
         let moved_state = DevState::for_state(moved.path().to_path_buf());
         prepare_state(&moved_state).unwrap();
         assert!(moved_state.marker().exists());

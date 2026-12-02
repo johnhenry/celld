@@ -83,3 +83,57 @@ test("--clean over an explicit state removes only what celld created", async () 
     fs.rmSync(foreign, { recursive: true, force: true });
   }
 });
+
+const devRun = async (project, args) => spawnSync(CELLD, ["dev", path.join(project, "wrangler.json"), "--port", String(await freePort()), "--no-watch", ...args],
+  { encoding: "utf8", timeout: 120_000, env: { ...process.env, CELLD_TTL_MS: "60000" } });
+const counterProject = (name) => {
+  const project = tmp(name);
+  for (const f of ["wrangler.json", "worker.js"]) fs.copyFileSync(new URL(`./fixtures/counter/${f}`, import.meta.url), path.join(project, f));
+  return project;
+};
+
+test("a file only named objects.sqlite3 does not make a foreign directory adoptable or cleanable", async () => {
+  const project = counterProject("state-touch");
+  const foreign = tmp("state-touched");
+  fs.writeFileSync(path.join(foreign, "precious.txt"), "keep\n");
+  fs.writeFileSync(path.join(foreign, "objects.sqlite3"), "");   // touch
+  try {
+    for (const extra of [[], ["--clean"]]) {
+      const run = await devRun(project, ["--state", foreign, ...extra]);
+      assert.notEqual(run.status, 0, `celld ${extra} should refuse:\n${run.stdout}${run.stderr}`);
+      assert.match(`${run.stdout}${run.stderr}`, /refusing to (adopt|discard)/);
+      assert.doesNotMatch(`${run.stdout}${run.stderr}`, /discarded the existing/);
+      assert.equal(fs.readFileSync(path.join(foreign, "precious.txt"), "utf8"), "keep\n");
+      assert.ok(!fs.existsSync(path.join(foreign, ".celld-dev-state")), "no marker is planted");
+    }
+  } finally {
+    fs.rmSync(project, { recursive: true, force: true });
+    fs.rmSync(foreign, { recursive: true, force: true });
+  }
+});
+
+test("--clean refuses a symlinked state directory and keeps the data behind it", async () => {
+  const project = counterProject("state-link");
+  const root = tmp("state-link-root");
+  const target = path.join(root, "target");
+  const link = path.join(root, "link");
+  let node;
+  try {
+    node = await boot("counter", { args: ["--state", target], dir: project, keep: true });
+    assert.equal(await hit(node.port), 1);
+    await node.stop();
+    fs.symlinkSync(target, link);
+    const run = await devRun(project, ["--state", link, "--clean"]);
+    assert.notEqual(run.status, 0, `--clean through a link should refuse:\n${run.stdout}${run.stderr}`);
+    assert.match(`${run.stdout}${run.stderr}`, /symbolic link/);
+    assert.doesNotMatch(`${run.stdout}${run.stderr}`, /discarded the existing/);
+    assert.ok(fs.lstatSync(link).isSymbolicLink(), "the link is kept");
+    // The state behind the link is intact: a run through the link resumes it.
+    node = await boot("counter", { args: ["--state", link], dir: project, keep: true });
+    assert.equal(await hit(node.port), 2);
+  } finally {
+    await node?.stop();
+    fs.rmSync(project, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

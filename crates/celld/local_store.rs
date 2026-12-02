@@ -1,7 +1,8 @@
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 // Modified by John Henry (johnhenry/celld fork), 2026: keep SQLite connections for the
 // life of the store instead of one per operation (denoland/celld#330); covering listing
-// index with a prefix-bounded LIST (denoland/celld#328). See FORK.md.
+// index with a prefix-bounded LIST (denoland/celld#328); a batch of deletes is one
+// transaction, and the WAL is truncated back to a size limit after checkpoints. See FORK.md.
 // Portions from Cello (github.com/ryuzcorp/cello, commit 4695c31, "dev: answer local LISTs
 // from a covering index over a prefix range"): Modified by ryuzcorp (ryuzcorp/celld),
 // Copyright Ryuz Corp, Apache-2.0.
@@ -42,6 +43,17 @@ const STORE: &str = "celld development store";
 /// SQLite, so more than a few idle connections buy nothing; a burst that needs
 /// more opens extra connections and the surplus is closed on return.
 const MAX_IDLE_CONNECTIONS: usize = 4;
+
+/// What SQLite truncates the WAL back to when it restarts it after a
+/// checkpoint. Without a limit the `-wal` file keeps the size of the largest
+/// transaction it ever held (a large object, a burst while a reader blocked
+/// the checkpoint) for the life of the store.
+const JOURNAL_SIZE_LIMIT_BYTES: i64 = 64 * 1024 * 1024;
+
+/// Keys deleted in one transaction by `delete_stream`. One commit (one WAL
+/// sync) per batch instead of one per key: a compaction's L0 trim deletes up
+/// to a few hundred objects at once.
+const DELETE_BATCH_KEYS: usize = 256;
 
 #[derive(Clone, Debug)]
 pub(crate) struct LocalStore {
@@ -157,6 +169,45 @@ fn listing_sql(bounded: bool) -> &'static str {
     }
 }
 
+/// Whether `database` is a `celld dev` store: a SQLite database that has the
+/// store's `objects` table (with its columns) and its `store_sequence` table.
+/// Opened read-only and never created, so asking about a path changes nothing
+/// there; a missing file, an empty one (a `touch`), a file that is not SQLite
+/// and another program's database all answer false.
+pub(crate) fn is_store(database: &FsPath) -> bool {
+    use rusqlite::OpenFlags;
+    if !database.is_file() {
+        return false;
+    }
+    let Ok(connection) = Connection::open_with_flags(
+        database,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ) else {
+        return false;
+    };
+    let tables = connection.query_row(
+        "SELECT count(*) FROM sqlite_master
+         WHERE type = 'table' AND name IN ('objects', 'store_sequence')",
+        [],
+        |row| row.get::<_, i64>(0),
+    );
+    if !matches!(tables, Ok(2)) {
+        return false;
+    }
+    let columns: rusqlite::Result<BTreeSet<String>> = connection
+        .prepare("SELECT name FROM pragma_table_info('objects')")
+        .and_then(|mut statement| {
+            statement
+                .query_map([], |row| row.get::<_, String>(0))?
+                .collect()
+        });
+    columns.is_ok_and(|columns| {
+        ["key", "body", "etag", "modified_ms", "attributes"]
+            .iter()
+            .all(|column| columns.contains(*column))
+    })
+}
+
 impl LocalStore {
     pub(crate) fn open(database: impl AsRef<FsPath>) -> object_store::Result<Self> {
         let database = database.as_ref().to_path_buf();
@@ -227,6 +278,21 @@ impl LocalStore {
         result.map_err(|error| match error {
             OperationError::Sqlite(error) => db_error(error),
             OperationError::Store(error) => error,
+        })
+    }
+
+    /// Delete `keys` in one transaction.
+    fn delete_keys(&self, keys: &[String]) -> object_store::Result<()> {
+        self.with_connection(|connection| {
+            let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            {
+                let mut delete = transaction.prepare_cached("DELETE FROM objects WHERE key = ?1")?;
+                for key in keys {
+                    delete.execute([key])?;
+                }
+            }
+            transaction.commit()?;
+            Ok(())
         })
     }
 
@@ -353,6 +419,9 @@ fn configure_connection(connection: &Connection) -> object_store::Result<()> {
         .pragma_update(None, "synchronous", "FULL")
         .map_err(db_error)?;
     connection
+        .pragma_update(None, "journal_size_limit", JOURNAL_SIZE_LIMIT_BYTES)
+        .map_err(db_error)?;
+    connection
         .busy_timeout(Duration::from_secs(30))
         .map_err(db_error)
 }
@@ -416,6 +485,46 @@ impl ObjectStore for LocalStore {
             range,
             attributes: decode_attributes(&object.attributes)?,
         })
+    }
+
+    /// Deletes in batches, one transaction each, instead of one fsynced
+    /// commit per key (the default deletes key by key). A batch commits or
+    /// fails whole; a failed batch reports the error for each of its keys.
+    /// Deleting a missing key is not an error, as for `delete`.
+    fn delete_stream<'a>(
+        &'a self,
+        locations: BoxStream<'a, object_store::Result<Path>>,
+    ) -> BoxStream<'a, object_store::Result<Path>> {
+        locations
+            .chunks(DELETE_BATCH_KEYS)
+            .then(move |batch| {
+                let store = self.clone();
+                async move {
+                    let keys: Vec<String> = batch
+                        .iter()
+                        .filter_map(|location| location.as_ref().ok())
+                        .map(|location| location.to_string())
+                        .collect();
+                    let deleted = if keys.is_empty() {
+                        Ok(())
+                    } else {
+                        crate::asyncrt::blocking(move || store.delete_keys(&keys))
+                            .await
+                            .map_err(db_error)
+                            .and_then(|result| result)
+                    };
+                    let failure = deleted.err().map(|error| error.to_string());
+                    stream::iter(batch.into_iter().map(move |location| {
+                        let location = location?;
+                        match &failure {
+                            None => Ok(location),
+                            Some(message) => Err(message_error(message.clone())),
+                        }
+                    }))
+                }
+            })
+            .flatten()
+            .boxed()
     }
 
     async fn delete(&self, location: &Path) -> object_store::Result<()> {
@@ -732,6 +841,33 @@ mod tests {
     /// WAL and deleted `-wal` and `-shm`. A store that keeps a connection
     /// leaves them in place between operations.
     #[test]
+    fn only_a_real_store_is_recognized() {
+        let (directory, store) = store();
+        put(&store, "a", "1");
+        let database = directory.path().join("objects.sqlite3");
+        assert!(is_store(&database));
+        drop(store);
+        assert!(is_store(&database), "a closed store is still a store");
+
+        let other = tempfile::tempdir().unwrap();
+        let path = other.path().join("objects.sqlite3");
+        assert!(!is_store(&path), "missing");
+        std::fs::write(&path, b"").unwrap();
+        assert!(!is_store(&path), "an empty (touched) file");
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 0, "the check wrote to it");
+        std::fs::write(&path, b"not a database at all, just some text\n").unwrap();
+        assert!(!is_store(&path), "a text file");
+        std::fs::remove_file(&path).unwrap();
+        let foreign = Connection::open(&path).unwrap();
+        foreign
+            .execute_batch("CREATE TABLE objects (key TEXT); CREATE TABLE store_sequence (x);")
+            .unwrap();
+        drop(foreign);
+        assert!(!is_store(&path), "another program's database");
+        assert!(!is_store(other.path()), "a directory");
+    }
+
+    #[test]
     fn wal_files_stay_between_operations() {
         let (directory, store) = store();
         let wal = directory.path().join("objects.sqlite3-wal");
@@ -854,6 +990,104 @@ mod tests {
         assert_eq!(synchronous, 2, "synchronous must stay FULL");
         assert_eq!(journal, "wal");
         assert_eq!(timeout, 30_000);
+        let limit: i64 = store
+            .with_connection(|connection| {
+                Ok(connection.query_row("PRAGMA journal_size_limit", [], |row| row.get(0))?)
+            })
+            .unwrap();
+        assert_eq!(limit, JOURNAL_SIZE_LIMIT_BYTES);
+    }
+
+    /// Frames in the WAL since it last restarted, read with a passive
+    /// checkpoint (which copies but does not restart it).
+    fn wal_frames(store: &LocalStore) -> i64 {
+        store
+            .with_connection(|connection| {
+                Ok(connection.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |row| row.get(1))?)
+            })
+            .unwrap()
+    }
+
+    fn restart_wal(store: &LocalStore) {
+        store
+            .with_connection(|connection| {
+                connection.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn a_batch_of_deletes_is_one_transaction() {
+        let (_directory, store) = store();
+        for index in 0..200 {
+            put(&store, &format!("ltx/0/{index:04}"), "v");
+        }
+        put(&store, "keep", "v");
+        restart_wal(&store);
+        assert_eq!(wal_frames(&store), 0);
+        let locations: Vec<object_store::Result<Path>> = (0..200)
+            .map(|index| Ok(Path::from(format!("ltx/0/{index:04}"))))
+            .chain([Ok(Path::from("never-stored"))])
+            .collect();
+        let deleted: Vec<_> = host().block_on(
+            store
+                .delete_stream(stream::iter(locations).boxed())
+                .collect::<Vec<_>>(),
+        );
+        assert_eq!(deleted.len(), 201);
+        assert!(deleted.iter().all(Result::is_ok), "{deleted:?}");
+        let keys: Vec<String> = store.metadata("").unwrap().into_iter().map(|o| o.key).collect();
+        assert_eq!(keys, vec!["keep".to_string()]);
+        // One commit rewrites each touched page once; a commit per key
+        // appends at least one frame for each of the 200 deletes.
+        let frames = wal_frames(&store);
+        assert!(frames < 50, "{frames} WAL frames for one batch");
+    }
+
+    #[test]
+    fn a_delete_stream_passes_input_errors_through_and_deletes_the_rest() {
+        let (_directory, store) = store();
+        put(&store, "a", "v");
+        put(&store, "b", "v");
+        let locations: Vec<object_store::Result<Path>> = vec![
+            Ok(Path::from("a")),
+            Err(message_error("bad input")),
+            Ok(Path::from("b")),
+        ];
+        let deleted: Vec<_> = host().block_on(
+            store
+                .delete_stream(stream::iter(locations).boxed())
+                .collect::<Vec<_>>(),
+        );
+        assert!(deleted[0].is_ok() && deleted[1].is_err() && deleted[2].is_ok());
+        assert!(store.metadata("").unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_wal_shrinks_back_after_a_large_transaction() {
+        let (directory, store) = store();
+        let wal = directory.path().join("objects.sqlite3-wal");
+        // One transaction larger than the limit grows the WAL past it.
+        let big = vec![7u8; (JOURNAL_SIZE_LIMIT_BYTES as usize) + 16 * 1024 * 1024];
+        store
+            .put_sync("big".into(), Bytes::from(big), PutOptions::default())
+            .unwrap();
+        assert!(std::fs::metadata(&wal).unwrap().len() > JOURNAL_SIZE_LIMIT_BYTES as u64);
+        // A checkpoint lets the next writer restart the WAL from its start,
+        // and SQLite truncates it to the limit then.
+        store
+            .with_connection(|connection| {
+                connection.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(()))?;
+                Ok(())
+            })
+            .unwrap();
+        for index in 0..3 {
+            put(&store, &format!("small{index}"), "v");
+        }
+        let size = std::fs::metadata(&wal).unwrap().len();
+        assert!(size <= JOURNAL_SIZE_LIMIT_BYTES as u64, "WAL is {size} bytes");
+        assert_eq!(store.read("big").unwrap().size as usize, (JOURNAL_SIZE_LIMIT_BYTES as usize) + 16 * 1024 * 1024);
     }
 
     #[test]
@@ -937,6 +1171,21 @@ mod tests {
         }
         assert!(store.idle.lock().unwrap().len() <= MAX_IDLE_CONNECTIONS);
         assert_eq!(store.metadata("").unwrap().len(), 160);
+    }
+
+    /// The process's host runtime, which `delete_stream` hands its blocking
+    /// work to (via `asyncrt::blocking`). Installed once for this test binary.
+    fn host() -> &'static tokio::runtime::Runtime {
+        static HOST: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
+        HOST.get_or_init(|| {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap();
+            crate::asyncrt::set_host_handle(runtime.handle().clone());
+            runtime
+        })
     }
 
     fn block_on<T>(future: impl std::future::Future<Output = T>) -> T {
