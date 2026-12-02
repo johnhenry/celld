@@ -1,4 +1,7 @@
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
+// Modified by John Henry (johnhenry/celld fork), 2026: an upstream fetch() response body is bounded by an idle deadline
+// instead of a total request timeout (fork patch: head-only fetch timeout). Portions adapted from Cello (github.com/ryuzcorp/cello,
+// commit d0e4168), Modified by Ryuz Corp, Copyright Ryuz Corp, Apache-2.0. See FORK.md.
 
 //! The HTTP stream registry: request and response bodies that cross the host
 //! boundary by id rather than by value. Engine-neutral; `crate::js`
@@ -19,6 +22,7 @@ use std::sync::atomic::AtomicU8;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::sync::OnceLock;
+use std::time::Duration;
 use std::sync::Weak;
 
 // Keep IDs process-global. A counter in each Domain could reuse an ID from a
@@ -1833,11 +1837,15 @@ pub(crate) async fn next_http_stream_chunk(
     source: &mut HttpStreamSource,
 ) -> Result<Option<Vec<u8>>, String> {
     match source {
-        HttpStreamSource::Response(response) => response
-            .chunk()
-            .await
-            .map(|chunk| chunk.map(|bytes| bytes.to_vec()))
-            .map_err(|error| format!("response stream: {error}")),
+        HttpStreamSource::Response(response) => {
+            let idle = Duration::from_millis(HTTP_STREAM_IDLE_TIMEOUT_MS);
+            match crate::asyncrt::timeout(idle, response.chunk()).await {
+                Ok(chunk) => chunk
+                    .map(|chunk| chunk.map(|bytes| bytes.to_vec()))
+                    .map_err(|error| format!("response stream: {error}")),
+                Err(_) => Err(idle_error()),
+            }
+        }
         HttpStreamSource::Receiver(receiver) => match receiver.recv().await {
             Some(Ok(bytes)) => Ok(Some(bytes)),
             Some(Err(error)) => Err(error),
@@ -1955,15 +1963,44 @@ pub(crate) async fn response_stream_close(
     Ok(())
 }
 
+fn idle_error() -> String {
+    format!(
+        "response stream: no bytes for {} seconds of inactivity",
+        HTTP_STREAM_IDLE_TIMEOUT_MS / 1_000
+    )
+}
+
+/// An upstream `fetch()` response body under the HTTP stream idle deadline: a
+/// read that receives no bytes for that long fails and ends the body, instead
+/// of parking a Worker turn (or a transfer to the client) on a black-holed
+/// peer forever. Every received chunk starts a fresh window, so a live stream
+/// is never cut. This bound replaces the total request timeout the fetch used
+/// to carry, which truncated a live stream at `CELLD_FETCH_TIMEOUT_S` (fork patch:
+/// head-only fetch timeout); the registry's own idle deadline cannot do it, because a read parked
+/// on the socket leases the entry and the sweeper only expires unheld ones.
+fn idle_bounded_stream(stream: HttpChunkStream) -> HttpChunkStream {
+    Box::pin(futures_util::stream::unfold(Some(stream), |state| async move {
+        let mut inner = state?;
+        let idle = Duration::from_millis(HTTP_STREAM_IDLE_TIMEOUT_MS);
+        match crate::asyncrt::timeout(idle, inner.next()).await {
+            Ok(Some(item)) => Some((item, Some(inner))),
+            Ok(None) => None,
+            Err(_) => Some((Err(idle_error()), None)),
+        }
+    }))
+}
+
 /// Move a host response source into a directly-polled stream. No pump task is
 /// needed: the eventual HTTP or JS consumer supplies the backpressure.
 fn http_chunk_stream(source: HttpStreamSource) -> HttpChunkStream {
     match source {
-        HttpStreamSource::Response(response) => Box::pin(response.bytes_stream().map(|chunk| {
-            chunk
-                .map(|bytes| bytes.to_vec())
-                .map_err(|error| format!("response stream: {error}"))
-        })),
+        HttpStreamSource::Response(response) => {
+            idle_bounded_stream(Box::pin(response.bytes_stream().map(|chunk| {
+                chunk
+                    .map(|bytes| bytes.to_vec())
+                    .map_err(|error| format!("response stream: {error}"))
+            })))
+        }
         HttpStreamSource::Receiver(receiver) => {
             Box::pin(tokio_stream::wrappers::ReceiverStream::new(receiver))
         }

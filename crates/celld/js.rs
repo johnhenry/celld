@@ -1,4 +1,6 @@
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
+// Modified by John Henry (johnhenry/celld fork), 2026: the outbound fetch budget bounds the response head, not the body
+// (fork patch: head-only fetch timeout; adapted from Cello d0e4168, Copyright Ryuz Corp, Apache-2.0). See FORK.md.
 
 // The raw V8 adapter and its child modules remain outside the Actor execution
 // domain. The Actor-reachable wake and WebSocket state is injected through
@@ -9192,13 +9194,17 @@ fn op_fetch(
             finish(false, None, Some(error.clone()));
         })?;
         let m = reqwest::Method::from_bytes(method.as_bytes()).unwrap_or(reqwest::Method::GET);
-        // a timeout bounds a black-hole host: the future settles (Err) instead
-        // of parking run_loop forever — the hang the Drop guard can't catch.
+        // The budget bounds the request, not the body: the connect, a streamed
+        // request body and the wait for the response head settle (Err)
+        // instead of parking run_loop forever (the hang the Drop guard can't
+        // catch), while a live response body keeps streaming. reqwest's
+        // request timeout is a TOTAL deadline that truncated a stream (an SSE
+        // feed, a proxied download) at the budget (fork patch: head-only fetch timeout). A body that
+        // goes silent still ends, at the HTTP stream idle deadline (see
+        // `http_streams::idle_bounded_response`).
         let fetch_timeout = crate::env_vars::positive_or("CELLD_FETCH_TIMEOUT_S", 120)
             .expect("validated CELLD_FETCH_TIMEOUT_S");
-        let mut rb = client
-            .request(m, &url)
-            .timeout(std::time::Duration::from_secs(fetch_timeout));
+        let mut rb = client.request(m, &url);
         // reqwest omits Content-Length for an empty Vec, which collapses the
         // wire representation of `Some([])` into the representation of
         // `None`. Install the zero length here unless the Worker supplied a
@@ -9233,14 +9239,23 @@ fn op_fetch(
         // connection, which is what tells the upstream to stop producing. After
         // this point the response body is a registered stream, and
         // `__http_stream_cancel` is what ends it.
+        let send = async move {
+            match crate::asyncrt::timeout(std::time::Duration::from_secs(fetch_timeout), rb.send())
+                .await
+            {
+                Ok(Ok(response)) => Ok(response),
+                Ok(Err(error)) => Err(fetch_request_error(&error)),
+                Err(_) => Err(format!("fetch: no response head within {fetch_timeout} s")),
+            }
+        };
         let sent = match cancel {
             Some(cancel) => crate::asyncrt::select_biased! {
                 "a cancel that is ready wins a tie, so an aborted request never \
                  hands back a response and never leaves a body stream nobody reads";
                 _ = cancel => None,
-                result = rb.send() => Some(result),
+                result = send => Some(result),
             },
-            None => Some(rb.send().await),
+            None => Some(send.await),
         };
         let Some(sent) = sent else {
             let error = "fetch: the request was aborted".to_string();
@@ -9275,8 +9290,7 @@ fn op_fetch(
                 })
                 .to_string())
             }
-            Err(e) => {
-                let error = fetch_request_error(&e);
+            Err(error) => {
                 finish(false, None, Some(error.clone()));
                 Err(error)
             }
