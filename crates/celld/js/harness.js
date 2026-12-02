@@ -1,3 +1,4 @@
+// Modified by John Henry (johnhenry/celld fork), 2026: a FixedLengthStream response body implies Content-Length (fork patch: streamed Content-Length). See FORK.md.
 // The DO object model and the Cloudflare-compatible runtime surface, run
 // once per isolate by `js.rs::install_harness` after the Web-API prelude.
 // Lived as a 4,000-line raw string inside js.rs until 2026-07-29; it is a
@@ -11475,11 +11476,19 @@ __celld.__readResponse = (r) => {
       )
     : 0;
   if (bodyStreamId) {
+    const outHeaders = Array.from(r.headers);
+    // A FixedLengthStream body implies Content-Length, as in workerd (fork patch:
+    // streamed Content-Length). The host forwards a valid Content-Length on a streamed body.
+    const declared = r.body?._expectedLength;
+    if (Number.isSafeInteger(declared) && declared >= 0 &&
+        !r.headers.has("content-length") &&
+        !r.headers.has("transfer-encoding"))
+      outHeaders.push(["content-length", String(declared)]);
     return {
       status: r.status,
       bodyBytes: new Uint8Array(),
       bodyStreamId,
-      headersJson: JSON.stringify(Array.from(r.headers)),
+      headersJson: JSON.stringify(outHeaders),
       wsTargetJson: JSON.stringify(wsTarget),
       workerSocketId,
     };

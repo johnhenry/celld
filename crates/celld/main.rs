@@ -1,5 +1,6 @@
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
-// Modified by John Henry (johnhenry/celld fork), 2026: see FORK.md (error reply content type, fork patch: plain-text error type).
+// Modified by John Henry (johnhenry/celld fork), 2026: see FORK.md (error reply content type, fork patch: plain-text error type;
+// streamed response Content-Length, fork patch: streamed Content-Length).
 
 // The binary contains connection, startup, shutdown, and V8 shell code. The
 // library Actor owns the execution domain and its routed adapters.
@@ -348,16 +349,36 @@ fn peer_response(mut response: HttpReply) -> HttpReply {
 /// 1xx or 204 status, so those never carry one even on a HEAD path.
 fn forwards_worker_header(
     name: &str,
+    value: &str,
     preserve_representation_length: bool,
+    streamed: bool,
     status: StatusCode,
 ) -> bool {
-    !matches!(
+    if matches!(
         name.to_ascii_lowercase().as_str(),
         "connection" | "transfer-encoding"
-    ) && (!name.eq_ignore_ascii_case("content-length")
-        || (preserve_representation_length
-            && !status.is_informational()
-            && status != StatusCode::NO_CONTENT))
+    ) {
+        return false;
+    }
+    if !name.eq_ignore_ascii_case("content-length") {
+        return true;
+    }
+    let bodyless = status.is_informational() || status == StatusCode::NO_CONTENT;
+    if preserve_representation_length && !bodyless {
+        return true;
+    }
+    // A streamed body the Worker sized (an explicit Content-Length, or a
+    // FixedLengthStream) keeps its length on the wire, so a client can size
+    // and range-request it (fork patch: streamed Content-Length). hyper then enforces it: a stream
+    // that ends short or runs long aborts the connection, as in workerd. A
+    // value that is not a single non-negative integer is dropped and the body
+    // goes out chunked. A buffered body never needs this: the host measures it.
+    streamed
+        && !bodyless
+        && status != StatusCode::NOT_MODIFIED
+        && !value.is_empty()
+        && value.bytes().all(|byte| byte.is_ascii_digit())
+        && value.parse::<u64>().is_ok()
 }
 
 fn runtime_response(
@@ -367,9 +388,11 @@ fn runtime_response(
     let Ok(status) = StatusCode::from_u16(worker_response.status) else {
         return response(StatusCode::INTERNAL_SERVER_ERROR, "invalid Worker status");
     };
+    let streamed = worker_response.stream.is_some();
     let mut builder = Response::builder().status(status);
     for (name, value) in worker_response.headers {
-        if !forwards_worker_header(&name, preserve_representation_length, status) {
+        if !forwards_worker_header(&name, &value, preserve_representation_length, streamed, status)
+        {
             continue;
         }
         builder = builder.header(name, value);
