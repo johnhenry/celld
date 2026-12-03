@@ -25,13 +25,24 @@ export async function bootWorkerd(name, { readyPath = "/health", replace = {}, n
   }
   const wrangler = JSON.parse(fs.readFileSync(path.join(dir, "wrangler.json"), "utf8"));
   const port = await freePort();
+  // Translate wrangler's Durable Object bindings + migrations into workerd
+  // config, so a DO fixture (storage, DO RPC) runs on workerd too; a stateless
+  // fixture has no `durable_objects` and these stay empty.
+  const dos = wrangler.durable_objects?.bindings ?? [];
+  const sqliteClasses = new Set((wrangler.migrations ?? []).flatMap((m) => m.new_sqlite_classes ?? []));
+  const doNamespaces = dos.map((b) => `(className = "${b.class_name}", uniqueKey = "${b.class_name}"${sqliteClasses.has(b.class_name) ? ", enableSql = true" : ""})`);
+  const doBindings = dos.map((b) => `(name = "${b.name}", durableObjectNamespace = "${b.class_name}")`);
+  const doConfig = dos.length ? `
+    durableObjectNamespaces = [${doNamespaces.join(", ")}],
+    durableObjectStorage = (inMemory = void),
+    bindings = [${doBindings.join(", ")}],` : "";
   fs.writeFileSync(path.join(dir, "config.capnp"), `using Workerd = import "/workerd/workerd.capnp";
 const config :Workerd.Config = (
   services = [(name = "main", worker = (
     modules = [(name = "${wrangler.main}", esModule = embed "${wrangler.main}")],
     compatibilityDate = "${wrangler.compatibility_date}",
     compatibilityFlags = ${JSON.stringify(wrangler.compatibility_flags ?? [])},${network ? `
-    globalOutbound = "net",` : ""}
+    globalOutbound = "net",` : ""}${doConfig}
   ))${network ? `, (name = "net", network = (allow = ["public", "private", "local"]))` : ""}],
   sockets = [(name = "http", address = "127.0.0.1:${port}", http = (), service = "main")],
 );

@@ -1,4 +1,5 @@
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
+// Modified by John Henry (johnhenry/celld fork), 2026: capture CryptoKey (and DOMException) after the crypto bootstrap so the storage/RPC serializer can refuse a CryptoKey (fork patch: Web Crypto key checks). See FORK.md.
 
 //! Isolate bootstrap: what a fresh context needs before user code runs.
 //!
@@ -305,6 +306,10 @@ pub(super) fn install_harness<'s>(
     for source in POST_HARNESS {
         run_bootstrap_static_script(scope, source, arguments)?;
     }
+    // crypto.js (in POST_HARNESS) has run, so CryptoKey now exists: capture it
+    // for the storage/RPC serializer's CryptoKey refusal (fork patch: Web
+    // Crypto key checks), before any user code can replace the global.
+    storage_ops::capture_storage_host_types(scope);
     // Resolving the event hooks belongs to installing the harness, not to the
     // first event: the harness is what defines them, and a caller that
     // installed the harness without them would silently fall back to nothing

@@ -1,4 +1,5 @@
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
+// Modified by John Henry (johnhenry/celld fork), 2026: the storage/RPC value serializer refuses a CryptoKey with DataCloneError, as workerd does, instead of storing or transferring an inert husk (fork patch: Web Crypto key checks). See FORK.md.
 
 //! The V8 surface over `crate::storage`: key-value, SQL, and the value
 //! encoding shared by both.
@@ -891,6 +892,139 @@ impl v8::ValueSerializerImpl for StorageValueDelegate {
 
 impl v8::ValueDeserializerImpl for StorageValueDelegate {}
 
+/// Public host types captured once per isolate at bootstrap so the storage/RPC
+/// value serializer can match a `CryptoKey` without trusting a global a Worker
+/// may later replace (fork patch: Web Crypto key checks). `structuredClone`
+/// already refuses a CryptoKey in `harness.js`; this covers `state.storage.put`
+/// and service-binding/RPC, which marshal through V8's raw ValueSerializer and
+/// otherwise stored or transferred an inert husk of the key's public accessors.
+pub(super) struct StorageHostTypes {
+    crypto_key_prototype: v8::Global<v8::Object>,
+    dom_exception: Option<v8::Global<v8::Function>>,
+}
+
+/// Read `CryptoKey.prototype` and `DOMException` from the freshly bootstrapped
+/// global and hold them for the isolate's storage serializer. Called after the
+/// crypto bootstrap script and before user code runs, so the captured handles
+/// are the genuine ones a Worker cannot swap. An isolate without Web Crypto
+/// leaves the slot unset, and the serializer then behaves exactly as before.
+pub(super) fn capture_storage_host_types(scope: &mut v8::PinScope) {
+    let context = scope.get_current_context();
+    let global = context.global(scope);
+    let crypto_key_name = v8::String::new(scope, "CryptoKey").unwrap();
+    let Some(crypto_key) = global
+        .get(scope, crypto_key_name.into())
+        .and_then(|value| value.try_cast::<v8::Object>().ok())
+    else {
+        return;
+    };
+    let prototype_name = v8::String::new(scope, "prototype").unwrap();
+    let Some(prototype) = crypto_key
+        .get(scope, prototype_name.into())
+        .and_then(|value| value.try_cast::<v8::Object>().ok())
+    else {
+        return;
+    };
+    let dom_name = v8::String::new(scope, "DOMException").unwrap();
+    let dom_exception = global
+        .get(scope, dom_name.into())
+        .and_then(|value| value.try_cast::<v8::Function>().ok())
+        .map(|constructor| v8::Global::new(scope, constructor));
+    let host_types = StorageHostTypes {
+        crypto_key_prototype: v8::Global::new(scope, prototype),
+        dom_exception,
+    };
+    scope.set_slot(host_types);
+}
+
+/// The storage/RPC value serializer. It mirrors [`StorageValueDelegate`]'s
+/// `throw_data_clone_error`, but additionally refuses a `CryptoKey` with a
+/// `DataCloneError` (as workerd and `structuredClone` do) instead of writing
+/// an inert husk of its public accessor getters (fork patch: Web Crypto key
+/// checks). Every other value serializes exactly as before: `is_host_object`
+/// answers false for it, so V8 takes its ordinary path.
+struct StorageSerializeDelegate<'a> {
+    crypto_key_prototype: Option<v8::Local<'a, v8::Object>>,
+    dom_exception: Option<v8::Local<'a, v8::Function>>,
+}
+
+impl StorageSerializeDelegate<'_> {
+    /// workerd's message, matched by `harness.js`'s `structuredClone` refusal.
+    const CRYPTO_KEY_REFUSAL: &'static str =
+        "Could not serialize object of type \"CryptoKey\". This type does not support serialization.";
+
+    fn is_crypto_key(&self, scope: &mut v8::PinScope, object: v8::Local<v8::Object>) -> bool {
+        let Some(prototype) = self.crypto_key_prototype else {
+            return false;
+        };
+        object
+            .get_prototype(scope)
+            .is_some_and(|proto| proto.strict_equals(prototype.into()))
+    }
+
+    fn throw_crypto_key_refusal(&self, scope: &mut v8::PinScope) {
+        let message = v8::String::new(scope, Self::CRYPTO_KEY_REFUSAL).unwrap();
+        if let Some(dom_exception) = self.dom_exception {
+            let name = v8::String::new(scope, "DataCloneError").unwrap();
+            if let Some(exception) =
+                dom_exception.new_instance(scope, &[message.into(), name.into()])
+            {
+                scope.throw_exception(exception.into());
+                return;
+            }
+        }
+        // Fallback only when DOMException is unavailable (no shipped isolate):
+        // a TypeError still refuses the value, and the RPC seam turns any
+        // serializer throw into a DataCloneError regardless.
+        let exception = v8::Exception::type_error(scope, message);
+        scope.throw_exception(exception);
+    }
+}
+
+impl v8::ValueSerializerImpl for StorageSerializeDelegate<'_> {
+    fn throw_data_clone_error(&self, scope: &mut v8::PinScope, message: v8::Local<v8::String>) {
+        let exception = v8::Exception::type_error(scope, message);
+        scope.throw_exception(exception);
+    }
+
+    fn has_custom_host_object(&self, _isolate: &v8::Isolate) -> bool {
+        // Consult `is_host_object` for every plain object so a CryptoKey is
+        // caught at any depth. Date/Map/Set/Array/typed arrays keep V8's own
+        // instance-type handling, which runs before this hook is reached.
+        true
+    }
+
+    fn is_host_object<'s>(
+        &self,
+        scope: &mut v8::PinScope<'s, '_>,
+        object: v8::Local<'s, v8::Object>,
+    ) -> Option<bool> {
+        Some(self.is_crypto_key(scope, object))
+    }
+
+    fn write_host_object<'s>(
+        &self,
+        scope: &mut v8::PinScope<'s, '_>,
+        object: v8::Local<'s, v8::Object>,
+        _serializer: &dyn v8::ValueSerializerHelper,
+    ) -> Option<bool> {
+        // Reached for a CryptoKey (via `is_host_object`) or a V8 embedder-field
+        // object (V8 routes those here directly, bypassing `is_host_object`).
+        if self.is_crypto_key(scope, object) {
+            self.throw_crypto_key_refusal(scope);
+        } else {
+            // Any genuine embedder-field host object keeps the refusal the unit
+            // `StorageValueDelegate` gave it through the trait's default here.
+            let message =
+                v8::String::new(scope, "Deno serializer: write_host_object not implemented")
+                    .unwrap();
+            let exception = v8::Exception::error(scope, message);
+            scope.throw_exception(exception);
+        }
+        None
+    }
+}
+
 #[derive(Clone)]
 struct TransientCloneDelegate<'a> {
     wasm_modules: std::rc::Rc<RefCell<Vec<v8::CompiledWasmModule>>>,
@@ -1010,8 +1144,29 @@ fn serialize_storage_value(
     scope: &mut v8::PinScope,
     value: v8::Local<v8::Value>,
 ) -> Option<Vec<u8>> {
+    // A CryptoKey is refused (DataCloneError), as workerd and structuredClone
+    // do, rather than written out as an inert husk (fork patch: Web Crypto key
+    // checks). The host types are captured once at bootstrap; an isolate that
+    // never got them serializes exactly as before.
+    let (crypto_key_prototype, dom_exception) = match scope.get_slot::<StorageHostTypes>() {
+        Some(host_types) => (
+            Some(host_types.crypto_key_prototype.clone()),
+            host_types.dom_exception.clone(),
+        ),
+        None => (None, None),
+    };
+    let crypto_key_prototype = crypto_key_prototype
+        .as_ref()
+        .map(|global| v8::Local::new(scope, global));
+    let dom_exception = dom_exception
+        .as_ref()
+        .map(|global| v8::Local::new(scope, global));
+    let delegate = StorageSerializeDelegate {
+        crypto_key_prototype,
+        dom_exception,
+    };
     let context = scope.get_current_context();
-    let serializer = v8::ValueSerializer::new(scope, Box::new(StorageValueDelegate));
+    let serializer = v8::ValueSerializer::new(scope, Box::new(delegate));
     serializer.write_header();
     if !serializer.write_value(context, value).unwrap_or(false) {
         return None;

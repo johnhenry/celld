@@ -1,7 +1,7 @@
 # Modified by John Henry (johnhenry/celld fork), 2026: version is 0.6.3-cellr.N. See FORK.md.
 [package]
 name = "celld"
-version = "0.6.3-cellr.3"
+version = "0.6.3-cellr.4"
 edition = "2021"
 rust-version = "1.94.1"
 license = "Apache-2.0"
