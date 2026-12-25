@@ -71,6 +71,7 @@
   const _TextEncoderPrototypeEncode = _uncurryThis(TextEncoder.prototype.encode);
   const _textDecodeOnce = $$textDecoderDecodeOnce;
   const _cryptoOperation = __crypto_operation;
+  const _markUnserializable = __mark_unserializable;
   const _hkdf = $$hkdf;
   const _pbkdf2 = $$pbkdf2;
   const _timingSafeEqual = $$timingSafeEqual;
@@ -575,6 +576,18 @@
     return copy;
   }
 
+  // workerd does not serialize a CryptoKey: structuredClone(), storage and
+  // RPC all throw this. The serializer behind storage and RPC would
+  // otherwise read the four attributes and write a plain object, which
+  // succeeds and comes back as something that is not a key.
+  function _refuseSerialization() {
+    throw new _DOMException(
+      'Could not serialize object of type "CryptoKey". This type does ' +
+        "not support serialization.",
+      "DataCloneError",
+    );
+  }
+
   class CryptoKey {
     constructor(token, type, algorithm, extractable, usages, material) {
       if (token !== _KEY_CONSTRUCTION) {
@@ -605,6 +618,7 @@
         extractable: getter((slots) => slots.extractable),
         usages: getter((slots) => _ObjectFreeze(_copyUsages(slots.usages))),
       });
+      _markUnserializable(this, _refuseSerialization);
     }
     get [Symbol.toStringTag]() { return "CryptoKey"; }
   }

@@ -25,6 +25,23 @@ export default {
       const hold = [];
       for (;;) hold.push(new Array(250_000).fill(hold.length));
     }
+    if (p === "/parse") {   // the same with many small objects per JSON.parse, a builtin that never polls for termination
+      const o = [];
+      for (let i = 0; i < 3e5; i++) o.push({ i, s: "y" + i });
+      const j = JSON.stringify(o);
+      const keep = [];
+      for (;;) keep.push(JSON.parse(j));
+    }
+    if (p === "/parse-shape") {   // JSON.parse still looks and behaves like the built-in
+      const d = Object.getOwnPropertyDescriptor(JSON, "parse");
+      const err = (f) => { try { f(); return null; } catch (e) { return e.name; } };
+      return Response.json({
+        name: JSON.parse.name, length: JSON.parse.length, source: String(JSON.parse), prototype: "prototype" in JSON.parse,
+        flags: [d.writable, d.enumerable, d.configurable], construct: err(() => new JSON.parse("1")), syntax: err(() => JSON.parse("{")), none: err(() => JSON.parse()),
+        revived: JSON.parse('{"a":[1,2]}', (k, v) => (typeof v === "number" ? v * 2 : v)), detached: (0, JSON.parse)("[1]"),
+        proto: Object.hasOwn(JSON.parse('{"__proto__":1}'), "__proto__"),
+      });
+    }
     if (p === "/leak") {   // retain 20 MiB of heap per call in this isolate
       kept.push(new Array(2_500_000).fill(1));
       return Response.json({ retained: kept.length });
