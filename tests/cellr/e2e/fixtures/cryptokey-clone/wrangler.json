@@ -1,0 +1,4 @@
+{ "name": "cryptokey-clone", "main": "worker.js", "compatibility_date": "2026-10-08", "no_bundle": true,
+  "durable_objects": { "bindings": [{ "name": "D", "class_name": "Store" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Store"] }],
+  "queues": { "producers": [{ "binding": "Q", "queue": "keys" }], "consumers": [{ "queue": "keys" }] } }

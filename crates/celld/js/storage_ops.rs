@@ -1,4 +1,5 @@
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
+// Modified by John Henry (johnhenry/celld fork), 2026: a CryptoKey is refused by the storage and RPC serializer (johnhenry/celld#2).
 
 //! The V8 surface over `crate::storage`: key-value, SQL, and the value
 //! encoding shared by both.
@@ -880,16 +881,87 @@ pub(super) fn op_storage_sync_list_next(
     }
 }
 
-struct StorageValueDelegate;
+/// The private symbol that marks an object the storage serializer refuses.
+/// Its value is the function that throws the refusal. A private symbol is
+/// not reachable from guest code, and `has_private` reads own properties
+/// only, so the check runs no guest getter or proxy trap and changing the
+/// object's prototype does not lift it.
+fn unserializable_key<'s>(scope: &mut v8::PinScope<'s, '_>) -> v8::Local<'s, v8::Private> {
+    let name = v8::String::new(scope, "celld.unserializable").unwrap();
+    v8::Private::for_api(scope, Some(name))
+}
 
-impl v8::ValueSerializerImpl for StorageValueDelegate {
+/// `__mark_unserializable(object, refuse)`: from now on every serializer
+/// that uses `StorageSerializerDelegate` calls `refuse`, which must throw, when it
+/// reaches `object` at any depth.
+pub(super) fn op_mark_unserializable(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let Ok(object) = args.get(0).try_cast::<v8::Object>() else {
+        return;
+    };
+    let key = unserializable_key(scope);
+    object.set_private(scope, key, args.get(1));
+}
+
+/// The codec for everything that leaves the isolate as bytes: storage rows,
+/// RPC arguments and replies, `v8` queue messages, WebSocket attachments and
+/// workflow values.
+struct StorageSerializerDelegate<'a> {
+    /// `unserializable_key`, looked up once per serialization because V8
+    /// asks about every object in the graph.
+    unserializable: v8::Local<'a, v8::Private>,
+}
+
+impl v8::ValueSerializerImpl for StorageSerializerDelegate<'_> {
     fn throw_data_clone_error(&self, scope: &mut v8::PinScope, message: v8::Local<v8::String>) {
         let exception = v8::Exception::type_error(scope, message);
         scope.throw_exception(exception);
     }
+
+    fn has_custom_host_object(&self, _isolate: &v8::Isolate) -> bool {
+        true
+    }
+
+    // V8 asks this for every ordinary object once a delegate has custom host
+    // objects, in place of its own test for embedder fields, so that test is
+    // repeated here.
+    fn is_host_object<'s>(
+        &self,
+        scope: &mut v8::PinScope<'s, '_>,
+        object: v8::Local<'s, v8::Object>,
+    ) -> Option<bool> {
+        if object.internal_field_count() > 0 {
+            return Some(true);
+        }
+        object.has_private(scope, self.unserializable)
+    }
+
+    fn write_host_object<'s>(
+        &self,
+        scope: &mut v8::PinScope<'s, '_>,
+        object: v8::Local<'s, v8::Object>,
+        _serializer: &dyn v8::ValueSerializerHelper,
+    ) -> Option<bool> {
+        if let Some(refuse) = object
+            .get_private(scope, self.unserializable)
+            .and_then(|value| value.try_cast::<v8::Function>().ok())
+        {
+            let receiver = v8::undefined(scope).into();
+            // The refusal throws; a `None` here leaves its exception pending.
+            refuse.call(scope, receiver, &[])?;
+        }
+        let message = v8::String::new(scope, "Unsupported object type").unwrap();
+        self.throw_data_clone_error(scope, message);
+        None
+    }
 }
 
-impl v8::ValueDeserializerImpl for StorageValueDelegate {}
+struct StorageDeserializerDelegate;
+
+impl v8::ValueDeserializerImpl for StorageDeserializerDelegate {}
 
 #[derive(Clone)]
 struct TransientCloneDelegate<'a> {
@@ -1011,7 +1083,10 @@ fn serialize_storage_value(
     value: v8::Local<v8::Value>,
 ) -> Option<Vec<u8>> {
     let context = scope.get_current_context();
-    let serializer = v8::ValueSerializer::new(scope, Box::new(StorageValueDelegate));
+    let delegate = StorageSerializerDelegate {
+        unserializable: unserializable_key(scope),
+    };
+    let serializer = v8::ValueSerializer::new(scope, Box::new(delegate));
     serializer.write_header();
     if !serializer.write_value(context, value).unwrap_or(false) {
         return None;
@@ -1039,7 +1114,7 @@ pub(super) fn deserialize_storage_value<'s>(
         storage::StoredValue::V8(bytes) => {
             let context = scope.get_current_context();
             let deserializer =
-                v8::ValueDeserializer::new(scope, Box::new(StorageValueDelegate), &bytes);
+                v8::ValueDeserializer::new(scope, Box::new(StorageDeserializerDelegate), &bytes);
             deserializer.set_supports_legacy_wire_format(true);
             if !deserializer.read_header(context).unwrap_or(false) {
                 return None;

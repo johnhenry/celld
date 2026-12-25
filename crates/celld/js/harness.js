@@ -1,5 +1,5 @@
 // Modified by John Henry (johnhenry/celld fork): a loaded Worker's 101 carries its webSocket target to the caller (denoland/celld#305); join targets live in a harness-private map, never in guest-visible properties or constructor arguments.
-// Modified by John Henry (johnhenry/celld fork), 2026: a streamed response body's Content-Length is the body's own length (FixedLengthStream, expectedLength, or an untouched host body), never a Worker-set header (fork patch: streamed Content-Length); structuredClone() refuses a CryptoKey with DataCloneError, as workerd does (fork patch: Web Crypto key checks). See FORK.md.
+// Modified by John Henry (johnhenry/celld fork), 2026: a streamed response body's Content-Length is the body's own length (FixedLengthStream, expectedLength, or an untouched host body), never a Worker-set header (fork patch: streamed Content-Length); structuredClone() refuses a CryptoKey with DataCloneError, as workerd does (fork patch: Web Crypto key checks), and RPC and stub-bearing storage values refuse one whatever its prototype (johnhenry/celld#2); JSON.parse goes through one JavaScript function, so the heap limit can end a loop of large parses (johnhenry/celld#1). See FORK.md.
 // The DO object model and the Cloudflare-compatible runtime surface, run
 // once per isolate by `js.rs::install_harness` after the Web-API prelude.
 // Lived as a 4,000-line raw string inside js.rs until 2026-07-29; it is a
@@ -299,6 +299,17 @@ const __weakMapGet = Function.prototype.call.bind(WeakMap.prototype.get);
 const __weakMapSet = Function.prototype.call.bind(WeakMap.prototype.set);
 const __jsonStringifyTarget = JSON.stringify;
 const __jsonParseHost = JSON.parse;
+// A pending termination (the heap limit, the CPU limit) lands where V8 polls for it: on entry to a JavaScript function, or in a
+// loop once enough bytecode ran. JSON.parse is a builtin that polls nowhere, so `for (;;) keep.push(JSON.parse(text))`, which
+// runs a few bytecodes for each few hundred thousand objects, outgrew every heap extension before the poll came, until the
+// machine was out of memory. Going through one JavaScript function gives each call a poll. A bound method looks like the
+// original: no `new`, no prototype, and its source text is "[native code]".
+{
+  const { parse } = { parse(text, reviver) { return __jsonParseHost(text, reviver); } };
+  const bound = parse.bind(undefined);
+  Object.defineProperty(bound, "name", { value: "parse" });
+  Object.defineProperty(JSON, "parse", { value: bound });
+}
 const __wsTargetOf = (carrier) =>
   carrier !== null && (typeof carrier === "object" || typeof carrier === "function")
     ? __weakMapGet(__wsTargetMap, carrier) ?? null
@@ -3793,6 +3804,9 @@ __celld.__installLoaderEnv = (bytes, routes) => {
 // Request/Response) and no capabilities -- decoded like 0x01, but a
 // reply so tagged does not root its callee context. 0x00 = clone of
 // [error, ownProps] -- a callee exception crossing as a real Error.
+// Whether `v` is a CryptoKey, by its internal slots: `instanceof` misses one whose prototype was changed, and the walks below
+// would then copy its attributes into a plain object that the serializer accepts. crypto.js loads after this script.
+const __isCryptoKey = (v) => __celld.$$cryptoKeySlots(v) !== undefined;
 const __dataCloneError = (error) => new DOMException(
   String(error && error.message || error), "DataCloneError");
 const __rpcUnsupportedType = (value) => new DOMException(
@@ -3825,7 +3839,7 @@ const __rpcProject = (value) => {
         v instanceof ArrayBuffer || ArrayBuffer.isView(v) ||
         (typeof SharedArrayBuffer !== "undefined" &&
           v instanceof SharedArrayBuffer) ||
-        (typeof CryptoKey !== "undefined" && v instanceof CryptoKey) ||
+        __isCryptoKey(v) ||
         (typeof WebAssembly !== "undefined" &&
           v instanceof WebAssembly.Module) ||
         __util_proxy_details(v) !== undefined) return v;
@@ -4290,6 +4304,7 @@ const __stubLift = (value, allowCapabilities = true, originals) => {
         (typeof v !== "object" && typeof v !== "function")) return v;
     const cached = seen.get(v);
     if (cached !== undefined) return cached;
+    if (__isCryptoKey(v)) return v; // the serializer refuses it
     const meta = __stubMeta.get(v);
     if (meta) {
       if (!allowCapabilities) return v;
@@ -4946,6 +4961,7 @@ const __storedLift = (value) => {
         (typeof v !== "object" && typeof v !== "function")) return v;
     const cached = seen.get(v);
     if (cached !== undefined) return cached;
+    if (__isCryptoKey(v)) return v; // the serializer refuses it
     // Ordering mirrors __stubLift: identify proxies by their
     // side tables and brands before touching any property -- a
     // stub or pipeline proxy answers every property read with a

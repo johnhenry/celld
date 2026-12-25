@@ -57,6 +57,16 @@ complete record of modifications.
 | 0.6.3-cellr.3 | `LocalStore` deletes a batch of keys (`delete_stream`, up to 256 keys) in one transaction instead of one fsynced commit per key, so a fold's L0 trim costs one WAL sync, not hundreds; a batch commits or fails whole. Its kept connections set `journal_size_limit` to 64 MB, so the `-wal` file is truncated back after a checkpoint instead of keeping the size of the largest transaction it ever held. | `cargo test -p celld --lib local_store` | Own implementation |
 | 0.6.3-cellr.3 | Worker Loader: every external stub (`cloudflare:workers`, `node:*`) is built from the union of the names the main module and every sibling module import, so a sibling's named import (`RpcTarget`, `waitUntil`, `env`, ...) links although the main module does not import it, and a sibling's `import * as W` sees the whole surface. Before, the main module's stub won and the load failed with "does not provide an export named ...". Fixes denoland/celld#304. | `tests/cellr/e2e/loader-imports.test.mjs` | Adapted from Cello (github.com/ryuzcorp/cello) commit 5a7db54, Copyright Ryuz Corp, Apache-2.0 |
 | 0.6.3-cellr.3 | Worker Loader: a 101 WebSocket response from a loaded Worker keeps its `webSocket` across the loader fetch. Before, `op_loader_fetch` dropped the loaded Worker's socket, so the caller saw status 101 with `webSocket === null`. Now the socket is parked in a stash (`crates/celld/ws_registry.rs`) and the caller gets a join target for it, as for a Durable Object subrequest. The stash key is 128 random bits, unrelated to any socket id, and an entry is bound to the request that made the loader fetch (its isolate and request context): another request, of the same Worker or another, cannot claim it, and the entry stays for its own caller. Join targets (a loaded Worker's, a Durable Object's, a facet's) live in a harness-private map: no Response init member, WebSocket constructor argument or guest-set property names one, and none is readable from guest code. In that shape: a caller that returns the response to its own client keeps the direct route (the upgrade owns the loaded socket), and one that `accept()`s the client end gets a host pipe between the two sockets (`loaded_websocket_pipe`, `crates/celld/main/websocket.rs`); a 101 that the loaded Worker forwards from a Durable Object passes through as before. The parked socket holds the loaded Worker resident until it is released (even if the caller disposes of the loader stub), is released when either side closes or the caller's request retires, and an unclaimed one is dropped after 60 s. Open and released sockets are logged (`loaded_websocket` events). Known limit, unchanged: a stateless caller that `accept()`s a bound socket and relays it is closed when its request retires (also true of a Durable Object's socket); a Durable Object caller relays fine. Fixes denoland/celld#305. | `tests/cellr/e2e/ws-loader.test.mjs`; `tests/cellr/e2e/ws-loader-claim.test.mjs` (a target forged from the same Worker and from another, through every handle guest code has, claims nothing and the caller still gets its socket; a Durable Object's socket likewise; nothing on the caller's response exposes the target); `cargo test -p celld --lib loaded_stash` | Own implementation. Cello's fix for the same issue (commit f1df460) depends on its WebSocket join-token and ownership rewrite, which 0.6.3 does not have |
+| next | A `CryptoKey` is refused by the serializer behind Durable Object storage (`put`, `put` of many, `kv.put`, transactions), RPC arguments and replies, `v8` queue messages, WebSocket attachments and workflow values, at any depth and whatever its prototype, with workerd's DataCloneError message (a queue message keeps the queue's own "cannot be cloned" error). Before, those wrote its four attributes as a plain object: the write succeeded and what came back was not a key. The key is marked with a V8 private symbol when it is made, so guest code can neither see nor remove the mark and no getter runs. Other values round-trip as before. Fixes johnhenry/celld#2. | `tests/cellr/e2e/cryptokey-clone.test.mjs` | Own implementation |
+| next | `JSON.parse` goes through one (bound) JavaScript function. V8 polls for a pending termination when a JavaScript function is entered, and `JSON.parse` is a builtin that never polls, so a loop such as `for (;;) keep.push(JSON.parse(text))` with many small objects per parse outgrew every extension of the heap limit until the machine was out of memory. Now it ends with "Worker exceeded memory limit" (500) like other loops, and the node keeps serving. Fixes johnhenry/celld#1. | `tests/cellr/e2e/heap.test.mjs` | Own implementation |
+
+## Changes after 0.6.3-cellr.3 (not released)
+
+- Storing or sending a `CryptoKey` throws DataCloneError, as on workerd
+  (#2). A Worker that stored keys by accident got a plain object back; it
+  now gets the error. Export the key and store the bytes instead.
+- A loop that keeps large `JSON.parse` results is ended by the heap limit
+  instead of running the machine out of memory (#1).
 
 ## Changes in 0.6.3-cellr.3
 
@@ -119,6 +129,9 @@ Web Crypto behaviour celld does not match yet (workerd 2026-10-23):
 - A `CryptoKey`'s four properties are non-configurable own accessors; on
   workerd they are configurable own data properties (both read the key's
   internal state, so redefining one changes nothing on either).
+- `structuredClone()` still copies the attributes of a `CryptoKey` whose
+  prototype was replaced into a plain object (workerd refuses it); storage and
+  RPC refuse it.
 - node:crypto `KeyObject.toCryptoKey()` exists in celld; workerd throws "not
   implemented".
 
@@ -145,7 +158,7 @@ nix shell nixpkgs#rustc nixpkgs#cargo nixpkgs#gcc nixpkgs#gnumake \
 `cargo test -p celld` runs the unit tests (object store, response labelling,
 streamed framing); upstream's own `celld_internal_tests` suites are not in the
 public repository. `tests/cellr/e2e/` holds black-box tests that boot `celld dev`
-on a fixture (fetch timeout, streamed Content-Length, heap exhaustion, Web Crypto key checks, `--state`,
+on a fixture (fetch timeout, streamed Content-Length, heap exhaustion, Web Crypto key checks and key serialization, `--state`,
 dev-store L0 trim, Worker Loader imports and WebSockets):
 `CELLD=/path/to/celld nix shell nixpkgs#nodejs nixpkgs#esbuild --command node --test tests/cellr/e2e/*.test.mjs`
 (use the glob: the directory form fails on Node 24).
