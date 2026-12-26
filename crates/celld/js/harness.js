@@ -10739,8 +10739,9 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
   serializeAttachment(value) {
     // Structured clone, not JSON: Cloudflare accepts anything cloneable
     // here, so a Date must come back a Date and a Map a Map.
-    this._attachment = value;
+    // Encode first: a refused value throws here, and the previous attachment stays.
     __ws_attachment_set(this._id, __sc_encode(value));
+    this._attachment = value;
   }
   deserializeAttachment() { return this._attachment; }
   _dispatchMessage(data) {
